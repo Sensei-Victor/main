@@ -18,6 +18,7 @@ export {
   getProofHistoryAt,
   getProofHistoryCount,
   getOpenDisputeCount,
+  getRegistrationPause,
   registerProofOnStellar,
   verifyProof,
   getVerifierState,
