@@ -36,7 +36,7 @@ const MOCK_PROVENANCE: ProvenanceRecord = {
   },
   mismatches: [],
   staleness: { stale: false },
-  disputes: { openCount: null },
+  disputes: { status: 'loading', openCount: null },
   fetchedAt: '2026-07-25T12:00:00.000Z',
 }
 
@@ -140,7 +140,7 @@ const CHAIN_PROOF: ChainProofRecord = {
   issuer: null,
 }
 
-function renderCard(openDisputeCount: number | null | undefined) {
+function renderCard(openDisputeCount: Parameters<typeof buildProvenanceRecord>[0]['openDisputeCount']) {
   const provenance = buildProvenanceRecord({
     manifest: MANIFEST,
     chainProof: CHAIN_PROOF,
@@ -176,10 +176,21 @@ describe('ProvenanceCard dispute notice', () => {
     expect(screen.queryByText('Under dispute')).toBeNull()
   })
 
-  it('shows no notice when the count is unknown (lookup pending or failed)', () => {
+  it('shows no notice while the count is still loading', () => {
     renderCard(null)
 
     expect(screen.queryByTestId('provenance-dispute')).toBeNull()
+  })
+
+  it('shows dispute status unavailable when the read failed', () => {
+    renderCard({ status: 'unavailable' })
+
+    const notice = screen.getByTestId('provenance-dispute')
+    expect(notice).toHaveAttribute('role', 'status')
+    expect(notice).toHaveAttribute('data-dispute-status', 'unavailable')
+    expect(notice).toHaveTextContent('Dispute status unavailable')
+    expect(notice).toHaveTextContent('may still have open disputes')
+    expect(screen.queryByText('Under dispute')).toBeNull()
   })
 
   it('does not fold the dispute into the verification warning', () => {

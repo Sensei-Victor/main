@@ -147,19 +147,14 @@ perform_restore() {
   fi
   log_info "  Decryption successful"
 
-  # Extract the archive
-  log_info "Extracting backup..."
-  tar -xzf "$decrypted" -C "$RESTORE_DIR"
-  rm -f "$decrypted"
-
-  # Find the backup directory
+  # Validate the complete archive before writing any extracted files.
+  log_info "Validating and extracting backup..."
   local backup_dir
-  backup_dir=$(find "$RESTORE_DIR" -name "manifest.json" -type f -exec dirname {} \; 2>/dev/null | head -1)
-
-  if [ -z "$backup_dir" ]; then
-    log_error "Could not find manifest.json in extracted backup"
+  if ! backup_dir=$(python3 "$SCRIPT_DIR/restore_archive.py" "$decrypted" "$RESTORE_DIR"); then
+    log_error "Restore aborted: archive validation or integrity verification failed"
     return 1
   fi
+  rm -f "$decrypted"
 
   log_info "  Extracted to: $backup_dir"
 

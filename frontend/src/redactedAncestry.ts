@@ -8,6 +8,7 @@ import {
 } from './proofWorkerMemory'
 import { encodeFieldToBytes32Hex } from './verifierInputs'
 import { CircuitInputError } from './circuitInputSchema'
+import browserArtifactManifest from '../../zk/browser.artifacts.manifest.json'
 
 export const REDACTED_ANCESTRY_ARTIFACT_VERSION = 'redacted_ancestry/v1'
 export const REDACTED_ANCESTRY_PUBLIC_FIELDS = [
@@ -43,22 +44,82 @@ export type RedactedAncestryProof = {
   publicInputBytes: number
 }
 
+export type BrowserArtifactManifest = {
+  artifacts?: ReadonlyArray<{ path: string }>
+  skipped?: ReadonlyArray<string>
+}
+
+export type RedactedAncestryArtifactAvailability = {
+  available: boolean
+  status: 'available' | 'unsupported'
+  unavailableArtifacts: string[]
+}
+
+const REDACTED_ANCESTRY_ARTIFACT_PATHS = [
+  'frontend/public/noir/redacted_ancestry.json',
+  'frontend/public/noir/redacted_ancestry_helper.json',
+] as const
+
+/**
+ * Report whether the redacted ancestry artifacts are published, based on the
+ * checked-in browser artifact manifest. Artifacts the manifest marks as
+ * skipped (or does not list as published) are unavailable, and proving must
+ * not request them over the network.
+ */
+export function getRedactedAncestryArtifactAvailability(
+  manifest: BrowserArtifactManifest = browserArtifactManifest,
+  requiredPaths: ReadonlyArray<string> = REDACTED_ANCESTRY_ARTIFACT_PATHS,
+): RedactedAncestryArtifactAvailability {
+  const published = new Set((manifest.artifacts ?? []).map((entry) => entry.path))
+  const skipped = new Set(manifest.skipped ?? [])
+  const unavailableArtifacts = requiredPaths.filter(
+    (path) => skipped.has(path) || !published.has(path),
+  )
+  return {
+    available: unavailableArtifacts.length === 0,
+    status: unavailableArtifacts.length === 0 ? 'available' : 'unsupported',
+    unavailableArtifacts,
+  }
+}
+
+function assertRedactedAncestryArtifactsAvailable(
+  manifest: BrowserArtifactManifest,
+  requiredPaths?: ReadonlyArray<string>,
+): void {
+  if (!getRedactedAncestryArtifactAvailability(manifest, requiredPaths).available) {
+    throw new CircuitInputError('artifact_unavailable')
+  }
+}
+
 let helperPromise: Promise<{ circuit: CompiledCircuit; rawBytes: number }> | null = null
 let mainPromise: Promise<{ circuit: CompiledCircuit; rawBytes: number }> | null = null
 
 async function loadArtifact(path: string): Promise<{ circuit: CompiledCircuit; rawBytes: number }> {
   const response = await fetch(path, { cache: 'no-store' })
   if (!response.ok) throw new CircuitInputError('circuit_load_failed')
-  return readBoundedCircuitArtifact<CompiledCircuit>(response, path)
+  const { value, rawBytes } = await readBoundedCircuitArtifact<CompiledCircuit>(response, path)
+  return { circuit: value, rawBytes }
 }
 
 function loadHelper() {
-  helperPromise ??= loadArtifact('/noir/redacted_ancestry_helper.json')
+  if (!helperPromise) {
+    const promise = loadArtifact('/noir/redacted_ancestry_helper.json')
+    helperPromise = promise
+    void promise.catch(() => {
+      if (helperPromise === promise) helperPromise = null
+    })
+  }
   return helperPromise
 }
 
 function loadMain() {
-  mainPromise ??= loadArtifact('/noir/redacted_ancestry.json')
+  if (!mainPromise) {
+    const promise = loadArtifact('/noir/redacted_ancestry.json')
+    mainPromise = promise
+    void promise.catch(() => {
+      if (mainPromise === promise) mainPromise = null
+    })
+  }
   return mainPromise
 }
 
@@ -99,7 +160,9 @@ function encodePublicFrame(fields: string[]): string {
 /** Generate and locally verify an opt-in redacted ancestry proof. */
 export async function generateRedactedAncestryProof(
   input: RedactedAncestryWitness,
+  manifest: BrowserArtifactManifest = browserArtifactManifest,
 ): Promise<RedactedAncestryProof> {
+  assertRedactedAncestryArtifactsAvailable(manifest)
   const witnessInputs = validateWitness(input)
   let backend: UltraHonkBackend | null = null
   try {
@@ -172,7 +235,10 @@ export async function generateRedactedAncestryProof(
 }
 
 /** Verify a published ancestry proof locally using the pinned browser artifact. */
-export async function verifyRedactedAncestryProof(proof: RedactedAncestryProof): Promise<boolean> {
+export async function verifyRedactedAncestryProof(
+  proof: RedactedAncestryProof,
+  manifest: BrowserArtifactManifest = browserArtifactManifest,
+): Promise<boolean> {
   if (
     proof?.artifactVersion !== REDACTED_ANCESTRY_ARTIFACT_VERSION ||
     !/^(?:[0-9a-f]{2})+$/i.test(proof.proof) ||
@@ -181,6 +247,7 @@ export async function verifyRedactedAncestryProof(proof: RedactedAncestryProof):
   ) {
     throw new CircuitInputError('invalid_input')
   }
+  assertRedactedAncestryArtifactsAvailable(manifest, [REDACTED_ANCESTRY_ARTIFACT_PATHS[0]])
   const { circuit } = await loadMain()
   const fields = Array.from({ length: REDACTED_ANCESTRY_PUBLIC_FIELDS.length }, (_, index) => {
     const hex = proof.publicInputs.slice(index * 64, (index + 1) * 64)

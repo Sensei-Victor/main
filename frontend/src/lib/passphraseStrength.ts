@@ -7,7 +7,58 @@ export interface PassphraseStrengthResult {
 
 export const MIN_ACCEPTABLE_SCORE = 2;
 
-const COMMON_WORDS = new Set<string>([]);
+/**
+ * Bounded, local-only denylist of common passphrases and predictable words.
+ * Evaluated synchronously without network requests or external telemetry.
+ */
+export const COMMON_WORDS: ReadonlySet<string> = new Set<string>([
+  'password',
+  'passphrase',
+  'passw0rd',
+  'p@ssword',
+  'admin',
+  'administrator',
+  'welcome',
+  'letmein',
+  'qwerty',
+  'qwertyuiop',
+  'asdfgh',
+  'zxcvbn',
+  'iloveyou',
+  'dragon',
+  'monkey',
+  'football',
+  'baseball',
+  'sunshine',
+  'princess',
+  'shadow',
+  'master',
+  'secret',
+  'trustno1',
+  'access',
+  'default',
+  'changeme',
+  'guest',
+  'stellar',
+  'harpocrates',
+  'wallet',
+  'crypto',
+  '123456',
+  '12345678',
+  '123456789',
+  '000000',
+  '111111',
+  'abc123',
+]);
+
+const KEYBOARD_ROWS = [
+  'qwertyuiop',
+  'asdfghjkl',
+  'zxcvbnm',
+] as const;
+
+const KEYBOARD_SEQUENCE_MIN_LENGTH = 4;
+const NUMERIC_SEQUENCE_MIN_LENGTH = 3;
 
 function hasLower(value: string): boolean {
   return /[a-z]/.test(value);
@@ -34,6 +85,58 @@ function isCommonWord(value: string): boolean {
   return false;
 }
 
+function hasKeyboardSequence(value: string): boolean {
+  const normalized = value.toLowerCase();
+  if (normalized.length < KEYBOARD_SEQUENCE_MIN_LENGTH) return false;
+  for (const row of KEYBOARD_ROWS) {
+    const reversed = row.split('').reverse().join('');
+    for (let i = 0; i <= row.length - KEYBOARD_SEQUENCE_MIN_LENGTH; i += 1) {
+      const chunk = row.slice(i, i + KEYBOARD_SEQUENCE_MIN_LENGTH);
+      if (normalized.includes(chunk)) return true;
+      const revChunk = reversed.slice(i, i + KEYBOARD_SEQUENCE_MIN_LENGTH);
+      if (normalized.includes(revChunk)) return true;
+    }
+  }
+  return false;
+}
+
+function hasNumericSequence(value: string): boolean {
+  if (value.length < NUMERIC_SEQUENCE_MIN_LENGTH) return false;
+  let ascRun = 1;
+  let descRun = 1;
+  for (let i = 1; i < value.length; i += 1) {
+    const prev = value.charCodeAt(i - 1);
+    const curr = value.charCodeAt(i);
+    const prevIsDigit = prev >= 48 && prev <= 57;
+    const currIsDigit = curr >= 48 && curr <= 57;
+    if (prevIsDigit && currIsDigit) {
+      if (curr - prev === 1) {
+        ascRun += 1;
+        descRun = 1;
+      } else if (prev - curr === 1) {
+        descRun += 1;
+        ascRun = 1;
+      } else {
+        ascRun = 1;
+        descRun = 1;
+      }
+      if (ascRun >= NUMERIC_SEQUENCE_MIN_LENGTH || descRun >= NUMERIC_SEQUENCE_MIN_LENGTH) {
+        return true;
+      }
+    } else {
+      ascRun = 1;
+      descRun = 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * Synchronously estimates passphrase strength on a 0–4 scale using local-only
+ * heuristics (length, character classes, bounded common-word denylist,
+ * keyboard/numeric sequences, and repeated characters). Never transmits the
+ * passphrase.
+ */
 export function estimatePassphraseStrength(passphrase: string): PassphraseStrengthResult {
   const value = passphrase ?? '';
   const length = value.length;
@@ -64,6 +167,11 @@ export function estimatePassphraseStrength(passphrase: string): PassphraseStreng
   if (isCommonWord(value)) {
     score -= 2;
     suggestions.push('Avoid common words and predictable patterns.');
+  }
+
+  if (hasKeyboardSequence(value) || hasNumericSequence(value)) {
+    score -= 1;
+    suggestions.push('Avoid keyboard and numeric sequences.');
   }
 
   if (/(.)\1{2}/.test(value)) {

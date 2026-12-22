@@ -16,6 +16,7 @@ import { CONTRACT_NETWORK_PASSPHRASE } from "./stellar";
 import { buildProvenanceRecord } from "./provenance/provenanceModel";
 import {
   parseVerificationShareLink,
+  type ShareLinkErrorCode,
   type VerificationSharePayload,
 } from "./verificationShareLink";
 import {
@@ -65,17 +66,36 @@ function initialView(): AppView {
     : "landing";
 }
 
-function initialSharePayload(): VerificationSharePayload | null {
+type InitialShareLinkState = {
+  payload: VerificationSharePayload | null;
+  error: { code: ShareLinkErrorCode; message: string } | null;
+};
+
+function initialShareLinkState(): InitialShareLinkState {
   const parsed = parseVerificationShareLink(window.location.href);
-  return parsed.ok ? parsed.payload : null;
+  if (parsed.ok) {
+    return { payload: parsed.payload, error: null };
+  }
+  if (parsed.code === "MISSING_PAYLOAD") {
+    return { payload: null, error: null };
+  }
+  return {
+    payload: null,
+    error: { code: parsed.code, message: parsed.message },
+  };
 }
 
 function App() {
-  const [currentView, setCurrentView] = useState<AppView>(initialView);
-  const currentViewRef = useRef(currentView);
-  const [sharePayload] = useState<VerificationSharePayload | null>(
-    initialSharePayload,
+  const [initialShare] = useState<InitialShareLinkState>(initialShareLinkState);
+  const [currentView, setCurrentView] = useState<AppView>(() =>
+    initialShare.payload || initialShare.error ? "verify" : initialView(),
   );
+  const currentViewRef = useRef(currentView);
+  const sharePayload = initialShare.payload;
+  const [shareLinkError, setShareLinkError] = useState<{
+    code: ShareLinkErrorCode;
+    message: string;
+  } | null>(initialShare.error);
   const [isScrolled, setIsScrolled] = useState(false);
   const [releaseCompatibility] = useState<ReleaseCompatibilityResult>(() =>
     checkReleaseCompatibility(),
@@ -115,8 +135,6 @@ function App() {
 
   useEffect(() => {
     if (!sharePayload) return;
-    currentViewRef.current = "verify";
-    setCurrentView("verify");
     void verification.loadSharedVerification(sharePayload);
   }, [sharePayload, verification.loadSharedVerification]);
 
@@ -325,6 +343,33 @@ function App() {
               ⚠
             </span>
             <span>{walletNetworkMismatch}</span>
+          </div>
+        ) : null}
+
+        {shareLinkError ? (
+          <div
+            id="share-link-error-banner"
+            className="network-mismatch-banner network-mismatch-banner--global share-link-error-banner"
+            role="alert"
+            aria-live="assertive"
+            aria-atomic="true"
+            data-error-code={shareLinkError.code}
+          >
+            <span className="network-mismatch-icon" aria-hidden="true">
+              ⚠
+            </span>
+            <span>
+              <strong>Invalid verification link:</strong>{" "}
+              {shareLinkError.message} (<code>{shareLinkError.code}</code>)
+            </span>
+            <button
+              type="button"
+              className="release-compatibility-banner__dismiss"
+              onClick={() => setShareLinkError(null)}
+              aria-label="Dismiss verification link error"
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
           </div>
         ) : null}
 

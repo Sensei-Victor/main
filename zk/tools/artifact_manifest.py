@@ -14,6 +14,8 @@ match their source and the pinned toolchain in ``zk/toolchain.lock.json``.
                     from the matching build-target ACIR when both are on disk
     write-provenance  digest lock-declared circuit sources and emit published provenance
     verify-provenance fail if circuit sources drift from the committed provenance
+    inspect           offline provenance report: source revision, toolchain lock, and
+                      supported statement schemas; performs no downloads or proving
 
 State machine
 -------------
@@ -54,12 +56,15 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
 MANIFEST_FORMAT = "harpocrates.zk-artifact-manifest"
 MANIFEST_VERSION = 1
+REPRODUCIBILITY_REPORT_FORMAT = "harpocrates.zk-reproducibility-report"
+REPRODUCIBILITY_REPORT_VERSION = 1
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LOCK = REPO_ROOT / "zk" / "toolchain.lock.json"
@@ -79,6 +84,13 @@ EXIT_OK = 0
 EXIT_DRIFT = 1
 EXIT_USAGE = 2
 EXIT_FATAL = 3
+
+# Stable, documented exit codes for machine consumers (CI, wrappers).
+# EXIT_MISSING_TOOL: a required external tool (e.g. nargo, bb) is absent.
+# EXIT_DIGEST_DRIFT: a manifest/provenance digest no longer matches the tree.
+# Both are distinct from EXIT_FATAL (internal/compilation failure).
+EXIT_MISSING_TOOL = 4
+EXIT_DIGEST_DRIFT = EXIT_DRIFT
 
 
 class ArtifactState:
@@ -107,6 +119,28 @@ class ManifestVerificationError(BuildError):
     *before* any artifact bytes are read, so an unsigned or tampered release
     manifest can never reach a client. The message names only the failure
     reason — never artifact content or key material.
+    """
+
+
+class ArtifactPathEscapeError(BuildError):
+    """A declared artifact path resolves outside the selected release directory.
+
+    The message carries only the repo-relative *declared* path and the
+    containing root — never the absolute host path — so the error is safe to
+    surface in CI logs.
+    """
+
+
+class MissingToolError(BuildError):
+    """A required external toolchain binary is not available on PATH."""
+
+
+class ArtifactSizeMismatchError(BuildError):
+    """A declared artifact size disagrees with the on-disk size.
+
+    Raised *before* the file is hashed or decompressed, so a size mismatch
+    costs only a stat() rather than the full read/normalize/digest pipeline.
+    The message names the declared path and the two sizes only.
     """
 
 
@@ -305,12 +339,35 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _rel(path: Path) -> str:
+def _rel(path: Path, root: Path = REPO_ROOT) -> str:
     """Repo-relative, forward-slashed path — the only path form ever logged."""
     try:
-        return path.resolve().relative_to(REPO_ROOT).as_posix()
+        return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return path.name
+
+
+def resolve_within_root(declared: str, root: Path) -> Path:
+    """Resolve *declared* against *root* and require the result to stay inside.
+
+    Aliases (``..`` segments and symlinks) are resolved first, then the result
+    is required to live under the resolved *root*. On any escape the helper
+    raises :class:`ArtifactPathEscapeError` naming only the declared path and
+    the root name — never the absolute host path.
+    """
+    try:
+        root_resolved = root.resolve()
+        resolved = (root_resolved / declared).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ArtifactPathEscapeError(
+            f"artifact path {declared!r} cannot be resolved: {type(exc).__name__}"
+        ) from exc
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise ArtifactPathEscapeError(
+            f"artifact path {declared!r} resolves outside the release directory "
+            f"{root.name!r}; refusing to read it"
+        )
+    return resolved
 
 
 @dataclass
@@ -359,7 +416,7 @@ def digest_artifact(declaration: dict, lock: Lock, root: Path) -> ArtifactResult
     kind = declaration["kind"]
     role = declaration.get("role", "unknown")
     required = bool(declaration.get("required", False))
-    target = root / relative
+    target = resolve_within_root(relative, root)
 
     result = ArtifactResult(path=relative, kind=kind, role=role, state=ArtifactState.MISSING)
 
@@ -368,6 +425,7 @@ def digest_artifact(declaration: dict, lock: Lock, root: Path) -> ArtifactResult
         signal("artifact.state", path=relative, state=result.state, required=required)
         return result
 
+    # Use the resolved path for subsequent filesystem operations.
     size = target.stat().st_size
     if size > lock.limits.max_artifact_bytes:
         result.state = ArtifactState.OVERSIZE
@@ -380,6 +438,27 @@ def digest_artifact(declaration: dict, lock: Lock, root: Path) -> ArtifactResult
             limit=lock.limits.max_artifact_bytes,
         )
         return result
+
+    # Size validation (#1218): if the lock declares an expected size, check it
+    # against the on-disk stat *before* reading, normalizing, or hashing. A
+    # mismatch is rejected explicitly and deterministically; the error names
+    # the declared path and both sizes, never the absolute host path.
+    declared_size = declaration.get("size_bytes")
+    if declared_size is not None:
+        try:
+            declared_int = int(declared_size)
+        except (TypeError, ValueError) as exc:
+            raise BuildError(
+                f"artifact {relative}: declared size_bytes is not an integer"
+            ) from exc
+        if declared_int < 0:
+            raise BuildError(
+                f"artifact {relative}: declared size_bytes is negative"
+            )
+        if declared_int != size:
+            raise ArtifactSizeMismatchError(
+                f"artifact {relative}: declared size {declared_int} != actual {size}"
+            )
 
     try:
         data = target.read_bytes()
@@ -425,7 +504,7 @@ def collect_provenance(lock: Lock, root: Path) -> dict[str, str]:
                 raise BuildError(
                     f"provenance set exceeds {lock.limits.max_provenance_files} files"
                 )
-            found[_rel(path)] = sha256_hex(path.read_bytes())
+            found[_rel(path, root)] = sha256_hex(path.read_bytes())
     return dict(sorted(found.items()))
 
 
@@ -502,6 +581,29 @@ def serialize_manifest(manifest: dict) -> str:
     return json.dumps(manifest, sort_keys=True, indent=2) + "\n"
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` through a sibling staging file.
+
+    The staged file is flushed and fsynced before ``os.replace`` publishes it,
+    so an interrupted or failing write leaves the previous file intact instead
+    of truncating it.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, staging_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    staging = Path(staging_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staging, path)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+
+
 # ── Drift comparison ────────────────────────────────────────────────────────
 
 
@@ -556,6 +658,12 @@ def compare_manifests(expected: dict, actual: dict) -> list[str]:
         if after is None:
             findings.append(f"artifact {path}: missing from the rebuilt tree")
             continue
+        before_size = before.get("size_bytes", before.get("raw_bytes"))
+        after_size = after.get("size_bytes", after.get("raw_bytes"))
+        if before_size is not None and after_size is not None and before_size != after_size:
+            findings.append(
+                f"artifact {path}: size {before_size} -> {after_size}"
+            )
         if before.get("normalized_sha256") != after.get("normalized_sha256"):
             findings.append(
                 f"artifact {path}: normalized digest "
@@ -600,6 +708,192 @@ def _short(digest: str | None) -> str:
     if digest is None:
         return "absent"
     return digest[:16]
+
+
+def build_comparison_report(
+    first: dict,
+    second: dict,
+    *,
+    first_dir: str | None = None,
+    second_dir: str | None = None,
+) -> dict:
+    """Build a structured two-build reproducibility comparison report.
+
+    Distinguishes nondeterministic metadata-only drift (raw digest differs,
+    canonical/normalized digest matches) from changed executable artifacts
+    (normalized digest differs) and missing/unexpected artifacts.
+
+    Privacy: carries only repo-relative paths, roles, kinds, byte counts, and
+    digests — never artifact bytes.
+    """
+    policy_drift: list[str] = []
+
+    for key in ("format", "version"):
+        if first.get(key) != second.get(key):
+            policy_drift.append(
+                f"manifest {key}: expected {first.get(key)!r}, got {second.get(key)!r}"
+            )
+
+    for key, expected_value in sorted(first.get("toolchain", {}).items()):
+        actual_value = second.get("toolchain", {}).get(key)
+        if expected_value != actual_value:
+            policy_drift.append(
+                f"toolchain.{key}: expected {expected_value!r}, got {actual_value!r}"
+            )
+
+    if first.get("normalization_policy_sha256") != second.get("normalization_policy_sha256"):
+        policy_drift.append(
+            "normalization policy changed; artifacts digested under different rules"
+        )
+
+    first_prov = first.get("provenance", {})
+    second_prov = second.get("provenance", {})
+    for path in sorted(set(first_prov) | set(second_prov)):
+        before = first_prov.get(path)
+        after = second_prov.get(path)
+        if before != after:
+            policy_drift.append(f"source {path}: {_short(before)} -> {_short(after)}")
+
+    first_artifacts = {entry["path"]: entry for entry in first.get("artifacts", [])}
+    second_artifacts = {entry["path"]: entry for entry in second.get("artifacts", [])}
+
+    artifact_rows: list[dict[str, Any]] = []
+    counts = {
+        "reproducible": 0,
+        "metadata_only_drift": 0,
+        "executable_drift": 0,
+        "missing": 0,
+    }
+
+    for path in sorted(set(first_artifacts) | set(second_artifacts)):
+        before = first_artifacts.get(path)
+        after = second_artifacts.get(path)
+        ref = before or after or {}
+        kind = ref.get("kind", "unknown")
+        role = ref.get("role", "unknown")
+
+        if before is None:
+            classification = "missing_in_first"
+            detail = f"artifact {path}: present only in second build"
+            counts["missing"] += 1
+        elif after is None:
+            classification = "missing_in_second"
+            detail = f"artifact {path}: missing from second build"
+            counts["missing"] += 1
+        elif before.get("normalized_sha256") != after.get("normalized_sha256"):
+            classification = "executable_drift"
+            detail = (
+                f"artifact {path}: canonical/normalized digest changed "
+                f"({_short(before.get('normalized_sha256'))} -> "
+                f"{_short(after.get('normalized_sha256'))}); executable artifact differs"
+            )
+            counts["executable_drift"] += 1
+        elif before.get("raw_sha256") != after.get("raw_sha256"):
+            classification = "metadata_only_drift"
+            detail = (
+                f"artifact {path}: raw digest differs "
+                f"({_short(before.get('raw_sha256'))} -> {_short(after.get('raw_sha256'))}) "
+                "but canonical/normalized digest matches (nondeterministic metadata only)"
+            )
+            counts["metadata_only_drift"] += 1
+        else:
+            classification = "reproducible"
+            detail = "byte-for-byte identical across both builds"
+            counts["reproducible"] += 1
+
+        artifact_rows.append(
+            {
+                "path": path,
+                "kind": kind,
+                "role": role,
+                "classification": classification,
+                "first_raw_bytes": before.get("raw_bytes") if before else None,
+                "second_raw_bytes": after.get("raw_bytes") if after else None,
+                "first_normalized_bytes": before.get("normalized_bytes") if before else None,
+                "second_normalized_bytes": after.get("normalized_bytes") if after else None,
+                "first_raw_sha256": before.get("raw_sha256") if before else None,
+                "second_raw_sha256": after.get("raw_sha256") if after else None,
+                "first_normalized_sha256": before.get("normalized_sha256") if before else None,
+                "second_normalized_sha256": after.get("normalized_sha256") if after else None,
+                "detail": detail,
+            }
+        )
+
+    has_executable_drift = counts["executable_drift"] > 0
+    has_metadata_only_drift = counts["metadata_only_drift"] > 0
+    has_blocking_drift = has_executable_drift or counts["missing"] > 0 or bool(policy_drift)
+
+    if has_blocking_drift:
+        status = "non_reproducible"
+    elif has_metadata_only_drift:
+        status = "reproducible_with_metadata_drift"
+    else:
+        status = "reproducible"
+
+    return {
+        "format": REPRODUCIBILITY_REPORT_FORMAT,
+        "version": REPRODUCIBILITY_REPORT_VERSION,
+        "status": status,
+        "has_executable_drift": has_executable_drift,
+        "has_metadata_only_drift": has_metadata_only_drift,
+        "isolated_output_dirs": {
+            "first": first_dir,
+            "second": second_dir,
+        },
+        "toolchain": first.get("toolchain", {}),
+        "normalization_policy_sha256": first.get("normalization_policy_sha256"),
+        "summary": {
+            "total": len(artifact_rows),
+            "reproducible": counts["reproducible"],
+            "metadata_only_drift": counts["metadata_only_drift"],
+            "executable_drift": counts["executable_drift"],
+            "missing": counts["missing"],
+            "policy_drift": len(policy_drift),
+        },
+        "policy_drift": policy_drift,
+        "artifacts": artifact_rows,
+    }
+
+
+def format_comparison_report_markdown(report: dict) -> str:
+    """Render a reproducibility comparison report as a deterministic Markdown summary."""
+    summary = report["summary"]
+    lines = [
+        "# Two-Build Artifact Reproducibility Comparison Report",
+        "",
+        f"- **Status:** `{report['status']}`",
+        f"- **Total artifacts:** {summary['total']}",
+        f"- **Reproducible (byte-identical):** {summary['reproducible']}",
+        f"- **Metadata-only drift (canonical match):** {summary['metadata_only_drift']}",
+        f"- **Executable drift (canonical mismatch):** {summary['executable_drift']}",
+        f"- **Missing/unexpected:** {summary['missing']}",
+        f"- **Policy/provenance drift:** {summary['policy_drift']}",
+        "",
+    ]
+
+    if report.get("policy_drift"):
+        lines.append("## Policy & Provenance Drift")
+        lines.append("")
+        for item in report["policy_drift"]:
+            lines.append(f"- {item}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Artifacts",
+            "",
+            "| Artifact | Kind | Role | Classification | Build 1 Canonical | Build 2 Canonical |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for row in report.get("artifacts", []):
+        lines.append(
+            f"| `{row['path']}` | `{row['kind']}` | `{row['role']}` | "
+            f"`{row['classification']}` | `{_short(row['first_normalized_sha256'])}` | "
+            f"`{_short(row['second_normalized_sha256'])}` |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 
@@ -859,11 +1153,6 @@ def compare_published_to_targets(lock: Lock, root: Path) -> list[str]:
     for declaration in published_acir_declarations(lock):
         published_path = declaration["path"]
         target_path = published_to_build_target(published_path)
-        published = root / published_path
-        target = root / target_path
-        if not published.is_file() or not target.is_file():
-            continue
-
         published_decl = {
             "path": published_path,
             "kind": declaration.get("kind", "json"),
@@ -878,6 +1167,12 @@ def compare_published_to_targets(lock: Lock, root: Path) -> list[str]:
         }
         published_result = digest_artifact(published_decl, lock, root)
         target_result = digest_artifact(target_decl, lock, root)
+
+        # Missing files are not drift: either side may await a later publish.
+        if published_result.state in (ArtifactState.MISSING, ArtifactState.SKIPPED):
+            continue
+        if target_result.state in (ArtifactState.MISSING, ArtifactState.SKIPPED):
+            continue
 
         if published_result.state != ArtifactState.DIGESTED:
             findings.append(
@@ -1151,6 +1446,18 @@ def command_check_coverage(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def check_required_tools(names: Iterable[str]) -> None:
+    """Raise :class:`MissingToolError` naming the first absent tool.
+
+    Only the tool name is reported, never its resolved path or environment.
+    """
+    import shutil
+
+    for name in names:
+        if shutil.which(name) is None:
+            raise MissingToolError(f"required tool not found on PATH: {name}")
+
+
 # ── Commands ────────────────────────────────────────────────────────────────
 
 
@@ -1168,12 +1475,12 @@ def _fail_on_fatal(run: ManifestRun) -> None:
 
 def command_write(args: argparse.Namespace) -> int:
     lock = load_lock(Path(args.lock))
-    manifest, run = build_manifest(lock, REPO_ROOT)
+    root = Path(args.root) if getattr(args, "root", None) else REPO_ROOT
+    manifest, run = build_manifest(lock, root)
     _fail_on_fatal(run)
 
     output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(serialize_manifest(manifest), encoding="utf-8")
+    atomic_write_text(output, serialize_manifest(manifest))
 
     signal(
         "manifest.written",
@@ -1223,14 +1530,68 @@ def command_compare(args: argparse.Namespace) -> int:
     first = _load_manifest(Path(args.first))
     second = _load_manifest(Path(args.second))
 
+    report = build_comparison_report(
+        first,
+        second,
+        first_dir=getattr(args, "first_dir", None),
+        second_dir=getattr(args, "second_dir", None),
+    )
+
+    report_path = getattr(args, "report", None)
+    if report_path:
+        report_format = getattr(args, "report_format", "json") or "json"
+        out = Path(report_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if report_format == "markdown":
+            out.write_text(format_comparison_report_markdown(report), encoding="utf-8")
+        else:
+            out.write_text(serialize_manifest(report), encoding="utf-8")
+        signal(
+            "compare.report.written",
+            path=_rel(out),
+            format=report_format,
+            status=report["status"],
+        )
+
+    allow_metadata_drift = bool(getattr(args, "allow_metadata_drift", False))
     findings = compare_manifests(first, second)
+    if allow_metadata_drift:
+        blocking_findings = list(report["policy_drift"]) + [
+            row["detail"]
+            for row in report["artifacts"]
+            if row["classification"] in ("executable_drift", "missing_in_first", "missing_in_second")
+        ]
+        if blocking_findings:
+            for finding in blocking_findings:
+                signal("drift.finding", detail=finding)
+            signal(
+                "compare.failed",
+                findings=len(blocking_findings),
+                executable_drift=report["summary"]["executable_drift"],
+                metadata_only_drift=report["summary"]["metadata_only_drift"],
+            )
+            return EXIT_DRIFT
+        if report["has_metadata_only_drift"]:
+            signal(
+                "compare.metadata_drift",
+                count=report["summary"]["metadata_only_drift"],
+                status=report["status"],
+            )
+        signal("compare.ok", artifacts=len(first.get("artifacts", [])), status=report["status"])
+        return EXIT_OK
+
     if findings:
         for finding in findings:
             signal("drift.finding", detail=finding)
-        signal("compare.failed", findings=len(findings))
+        signal(
+            "compare.failed",
+            findings=len(findings),
+            executable_drift=report["summary"]["executable_drift"],
+            metadata_only_drift=report["summary"]["metadata_only_drift"],
+        )
         return EXIT_DRIFT
 
-    signal("compare.ok", artifacts=len(first.get("artifacts", [])))
+    signal("compare.ok", artifacts=len(first.get("artifacts", [])), status=report["status"])
     return EXIT_OK
 
 
@@ -1372,6 +1733,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     write = subparsers.add_parser("write", help="write a manifest from the working tree")
     write.add_argument("--output", default=str(DEFAULT_MANIFEST))
+    write.add_argument("--root", default=None, help="root directory to digest (defaults to repo root)")
     write.set_defaults(handler=command_write)
 
     verify = subparsers.add_parser("verify", help="fail on drift from a manifest")
@@ -1381,6 +1743,20 @@ def build_parser() -> argparse.ArgumentParser:
     compare = subparsers.add_parser("compare", help="diff two manifests (double build)")
     compare.add_argument("first")
     compare.add_argument("second")
+    compare.add_argument("--report", default=None, help="write structured comparison report to this path")
+    compare.add_argument(
+        "--report-format",
+        choices=("json", "markdown"),
+        default="json",
+        help="format for --report output (default: json)",
+    )
+    compare.add_argument(
+        "--allow-metadata-drift",
+        action="store_true",
+        help="exit 0 when only nondeterministic metadata differs and canonical digests match",
+    )
+    compare.add_argument("--first-dir", default=None, help="label for first isolated output directory")
+    compare.add_argument("--second-dir", default=None, help="label for second isolated output directory")
     compare.set_defaults(handler=command_compare)
 
     coverage = subparsers.add_parser(
@@ -1426,6 +1802,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         return int(args.handler(args))
+    except MissingToolError as error:
+        signal("run.error", reason=str(error), code="missing_tool")
+        return EXIT_MISSING_TOOL
     except BuildError as error:
         signal("run.error", reason=str(error))
         return EXIT_FATAL

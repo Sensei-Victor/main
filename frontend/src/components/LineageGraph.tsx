@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import type { LineageNode, LineageGraph, VirtualizationConfig } from '../types/lineage';
+import type { LineageNode, LineageGraph as LineageGraphData, VirtualizationConfig } from '../types/lineage';
 import { VirtualizedList } from '../lib/virtualized-list';
 
 interface LineageGraphProps {
-  graph: LineageGraph;
+  graph: LineageGraphData;
   config?: Partial<VirtualizationConfig>;
   onNodeClick?: (nodeId: string) => void;
   className?: string;
@@ -24,10 +24,9 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
 }) => {
   const config = { ...DEFAULT_CONFIG, ...userConfig };
   const containerRef = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  const [, setScrollTop] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [nodes, setNodes] = useState<LineageNode[]>([]);
-  const [layout, setLayout] = useState<Record<string, { x: number; y: number; width: number; height: number }>>({});
 
   // Initialize nodes from graph
   useEffect(() => {

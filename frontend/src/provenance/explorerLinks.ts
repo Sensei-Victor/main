@@ -1,3 +1,5 @@
+import { Networks, StrKey } from '@stellar/stellar-sdk'
+
 export type StellarNetwork = 'testnet' | 'public'
 
 const EXPLORER_BASE: Record<StellarNetwork, string> = {
@@ -5,8 +7,7 @@ const EXPLORER_BASE: Record<StellarNetwork, string> = {
   public: 'https://stellar.expert/explorer/public',
 }
 
-const PUBLIC_PASSPHRASE = 'Public Global Stellar Network ; February 2016'
-const TESTNET_PASSPHRASE = 'Test Stellar Network ; September 2015'
+const TX_HASH_RE = /^[0-9a-fA-F]{64}$/
 
 /**
  * Map a network passphrase to the stellar.expert network segment.
@@ -15,19 +16,40 @@ const TESTNET_PASSPHRASE = 'Test Stellar Network ; September 2015'
  * broken testnet explorer page.
  */
 export function networkFromPassphrase(passphrase: string): StellarNetwork | null {
-  if (passphrase === PUBLIC_PASSPHRASE) return 'public'
-  if (passphrase === TESTNET_PASSPHRASE) return 'testnet'
+  if (passphrase === Networks.PUBLIC) return 'public'
+  if (passphrase === Networks.TESTNET) return 'testnet'
   return null
 }
 
+/**
+ * Build a stellar.expert URL for a transaction hash after validating that it is
+ * a 64-character hexadecimal string.
+ */
 export function transactionExplorerUrl(network: StellarNetwork, txHash: string): string {
+  if (!TX_HASH_RE.test(txHash)) {
+    throw new Error('Invalid Stellar transaction hash: expected 64 hexadecimal characters')
+  }
   return `${EXPLORER_BASE[network]}/tx/${txHash}`
 }
 
+/**
+ * Build a stellar.expert URL for a Soroban contract ID after validating its
+ * StrKey (`C...`) encoding.
+ */
 export function contractExplorerUrl(network: StellarNetwork, contractId: string): string {
+  if (!StrKey.isValidContract(contractId)) {
+    throw new Error('Invalid Stellar contract ID')
+  }
   return `${EXPLORER_BASE[network]}/contract/${contractId}`
 }
 
+/**
+ * Build a stellar.expert URL for an account public key after validating its
+ * StrKey (`G...`) encoding.
+ */
 export function accountExplorerUrl(network: StellarNetwork, publicKey: string): string {
+  if (!StrKey.isValidEd25519PublicKey(publicKey)) {
+    throw new Error('Invalid Stellar account public key')
+  }
   return `${EXPLORER_BASE[network]}/account/${publicKey}`
 }

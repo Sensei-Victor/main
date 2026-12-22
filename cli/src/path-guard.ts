@@ -1,5 +1,7 @@
-import { realpath, stat } from 'node:fs/promises'
-import { basename, dirname, resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
+import process from 'node:process'
 
 function normalizeForCompare(targetPath: string): string {
   return process.platform === 'win32' ? targetPath.toLowerCase() : targetPath
@@ -68,5 +70,25 @@ export async function assertDistinctInputOutputPaths(
     if (input.path && (await pathsResolveToSameFile(input.path, outputPath))) {
       throw new SameInputOutputPathError(input.flag)
     }
+  }
+}
+
+export async function writeFileAtomic(
+  outputPath: string,
+  data: string | Uint8Array,
+  encoding: BufferEncoding = 'utf-8',
+): Promise<void> {
+  const absolute = resolve(outputPath)
+  const tempPath = join(
+    dirname(absolute),
+    `.${basename(absolute)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
+  )
+
+  try {
+    await writeFile(tempPath, data, { encoding, flag: 'wx' })
+    await rename(tempPath, absolute)
+  } catch (err) {
+    await rm(tempPath, { force: true }).catch(() => {})
+    throw err
   }
 }

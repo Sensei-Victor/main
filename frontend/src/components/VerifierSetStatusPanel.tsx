@@ -1,7 +1,7 @@
 import { useVerifierState } from '../hooks/useVerifierState'
 
 export function VerifierSetStatusPanel() {
-  const { verifierState, loading, error } = useVerifierState()
+  const { verifierState, loading, error, restoreRequired } = useVerifierState()
 
   if (loading) {
     return (
@@ -16,6 +16,16 @@ export function VerifierSetStatusPanel() {
       <div className="chain-grid" role="group" aria-label="Verifier set status error">
         <p className="muted" style={{ color: 'var(--text-error)' }}>
           Failed to load verifier state
+        </p>
+      </div>
+    )
+  }
+
+  if (restoreRequired) {
+    return (
+      <div className="chain-grid" role="group" aria-label="Verifier set status restore required">
+        <p className="muted">
+          Verifier state requires a ledger restore and could not be read from the current ledger.
         </p>
       </div>
     )

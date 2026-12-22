@@ -33,9 +33,9 @@ change the public-input frame or make the proof verifier-compatible.
 
 The verifier separately recognizes a five-field unscoped `silent_witness/v1`
 frame (`video_hash_hi`, `video_hash_lo`, `credential_root`, `nullifier`,
-`domain_tag`) and a seven-field scoped `silent_witness/v2` frame with
-`verifier_scope` and `epoch` before `domain_tag`. The browser retains the
-five-field and seven-field ABI paths for matching future artifacts, including
+`domain_tag`) and an eight-field scoped `silent_witness/v2` frame with
+`verifier_scope`, `epoch`, `domain_tag`, and `circuit_version`. The browser retains the
+five-field and eight-field ABI paths for matching future artifacts, including
 domain-tag and scope/epoch forwarding. It checks the returned field count,
 order, and values against the input and helper result. A scoped request cannot
 produce a four- or five-field proof. The aggregated proof path remains available.
@@ -54,17 +54,45 @@ transaction; see
 
 ## Artifact compatibility and migration
 
-The current Noir source declares seven public fields and a three-field helper
+The current Noir source declares eight public fields and a three-field helper
 return. The five-field verifier frame has **no matching checked-in browser
 artifact**. The published four-field proof can be generated and checked against
 its own artifact, but it must not be relabelled as a five-field verifier proof.
 The existing backend and contract verifier require their own five- or
-seven-field frames, so registration of a four-field browser proof still needs
+eight-field frames, so registration of a four-field browser proof still needs
 a coordinated artifact/verifier migration.
 
 Publishing a verifier-compatible browser artifact requires a separate pinned
-build and verifier compatibility check for the five-field and/or seven-field
+build and verifier compatibility check for the five-field and/or eight-field
 statement. The current source fails the pinned Nargo `1.0.0-beta.9` compile
 check, so that migration must resolve the source build first. Stored
 proofs are not rewritten. Rollback is the previous browser bundle; this change
 does not modify on-chain storage or the verifier codec.
+
+The public-input compatibility gate compares the reviewed statement descriptor
+and input-schema frames with the verifier conformance-vector schemas. In CI it
+also compares the Noir public signatures and circuit versions against the pull
+request base. Breaking layout changes require a higher circuit version; the
+Silent Witness layout must be added under a new versioned frame and vector
+schema without rewriting prior reviewed schemas. The input-envelope
+`input_schema_version` remains a separate version.
+
+## Stable error categories for unsupported input versions
+
+Pre-prover validation (`zk/tools/circuit_input_version.py` and the browser input
+guard in `frontend/src/circuitInputSchema.ts`) rejects unsupported or malformed
+circuit input versions **before** invoking an expensive prover, and maps
+failures to stable, privacy-safe error categories that never echo witness
+secrets or raw inputs:
+
+| Category | Trigger | Stage |
+| :--- | :--- | :--- |
+| `unsupported_circuit_version` | `circuit_version` does not match `CURRENT_CIRCUIT_VERSION` (`2`), or Noir asserts `"circuit version mismatch"` | Pre-prover guard & first constraint in `silent_witness/src/main.nr` |
+| `unsupported_input_schema_version` | `input_schema_version` does not match `CIRCUIT_INPUT_SCHEMA_VERSION` (`1`) | Pre-prover guard |
+| `malformed_circuit_version` | `circuit_version` or `input_schema_version` is non-integer, boolean, or negative | Pre-prover guard |
+| `circuit_constraint_unsatisfied` | Witness or domain constraint fails after version validation (`"malformed"` / `"unsupported"`) | Prover / witness execution |
+
+Inside `zk/noir/silent_witness/src/main.nr`, `circuit_version` is asserted
+before witness derivation so that version mismatches are always reported as
+`"circuit version mismatch"` rather than conflated with unsatisfied circuit
+constraints (`"malformed"`).

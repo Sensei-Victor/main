@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto'
 import { describe, it, expect, vi } from 'vitest'
-import { hex, sha256, sha256Blob, shortHash, fieldSecret } from './utils'
+import {
+  hex,
+  sha256,
+  sha256Blob,
+  shortHash,
+  fieldSecret,
+  FlowCancelledError,
+  isCancellationError,
+} from './utils'
 
 // ── hex ───────────────────────────────────────────────────────────────────
 
@@ -245,5 +253,35 @@ describe('fieldSecret', () => {
     for (const [label, seed] of vectors) {
       expect(await fieldSecret(label, seed)).toBe(reference(label, seed))
     }
+  })
+})
+
+// ── isCancellationError ───────────────────────────────────────────────────
+
+describe('isCancellationError', () => {
+  it('returns true for FlowCancelledError instances', () => {
+    expect(isCancellationError(new FlowCancelledError())).toBe(true)
+    expect(isCancellationError(new FlowCancelledError('Proof generation cancelled.'))).toBe(true)
+  })
+
+  it('returns true for AbortError instances', () => {
+    expect(isCancellationError(new DOMException('Aborted', 'AbortError'))).toBe(true)
+    const err = new Error('Operation aborted')
+    err.name = 'AbortError'
+    expect(isCancellationError(err)).toBe(true)
+  })
+
+  it('returns false for regular Error instances whose message contains "cancelled" or "aborted"', () => {
+    expect(isCancellationError(new Error('job cancelled'))).toBe(false)
+    expect(isCancellationError(new Error('Transaction aborted by contract'))).toBe(false)
+    expect(isCancellationError(new Error('Cancelled upstream'))).toBe(false)
+  })
+
+  it('returns false for non-Error values and other DOMExceptions', () => {
+    expect(isCancellationError(new DOMException('Network failed', 'NetworkError'))).toBe(false)
+    expect(isCancellationError('job cancelled')).toBe(false)
+    expect(isCancellationError({ name: 'AbortError', message: 'cancelled' })).toBe(false)
+    expect(isCancellationError(null)).toBe(false)
+    expect(isCancellationError(undefined)).toBe(false)
   })
 })

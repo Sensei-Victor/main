@@ -20,7 +20,7 @@ This document records the accessibility implementation for the Harpocrates front
 | Criterion | Implementation |
 |-----------|----------------|
 | 1.1.1 Non-text Content | SVG workflow diagram has `<title>` and `aria-labelledby`; decorative icons use `aria-hidden="true"`; EvilEye WebGL canvas container is `aria-hidden="true"` |
-| 1.3.1 Info and Relationships | Nav uses `<nav aria-label="Site navigation">`; tier tabs and batch filter tabs use `role="group"`; seed inputs have explicit `<label htmlFor>`; `<dl>` has `aria-label`; event list uses `role="list"` with `role="listitem"` |
+| 1.3.1 Info and Relationships | Nav uses `<nav aria-label="Site navigation">`; tier tabs and batch filter tabs use `role="group"`; seed inputs have explicit `<label htmlFor>`; `<dl>` has `aria-label`; event list uses `role="list"` with `role="listitem"`; Verification Detail Explorer uses `role="region"`, `aria-labelledby`, and hierarchical `<h3>`/`<h4>` headings |
 | 1.3.3 Sensory Characteristics | Selected tier indicated by `aria-pressed` (not colour alone); active tier tab also has `box-shadow` border, not just background colour |
 | 1.4.1 Use of Colour | Tier tab active state adds `box-shadow: inset 0 0 0 1px rgba(255,255,255,0.38)` in addition to background change |
 | 1.4.3 Contrast (Minimum) | Data-list `dt` raised from 0.38 to 0.62 opacity (~4.5:1 on dark background); `dd` raised to 0.92; page header sub-text raised to 0.72; lede text raised to 0.78; rail block headings raised to 0.62 |
@@ -36,7 +36,7 @@ This document records the accessibility implementation for the Harpocrates front
 | 2.1.1 Keyboard | All interactive elements are native `<button>`, `<a>`, or `<input>` — fully keyboard accessible; no `tabIndex` traps |
 | 2.1.2 No Keyboard Trap | Skip-link and standard DOM order; no modal overlays trapping focus |
 | 2.4.1 Bypass Blocks | Skip-to-content link (`<a href="#main-content" class="skip-link">`) is the first focusable element; it renders visibly on focus |
-| 2.4.3 Focus Order | View transitions move focus to the target view's `<h2>` via `studioHeadingRef` / `verifyHeadingRef` + `setTimeout(focus, 50)` |
+| 2.4.3 Focus Order | View transitions move focus to the target view's `<h2>` via `studioHeadingRef` / `verifyHeadingRef` + `setTimeout(focus, 50)`; evidence-stage transitions restore focus to the Studio status heading (or the Register proof control once a package is ready) only when the focused control was removed or disabled |
 | 2.4.4 Link Purpose | Download link has `aria-label` that includes the filename; nav buttons have descriptive text |
 | 2.4.6 Headings and Labels | `<h1>` on hero, `<h2>` on Evidence Studio and Verify Artifact, `<h3>` on each rail block; all inputs have explicit labels |
 | 2.4.7 Focus Visible | `:focus-visible` rule adds 2 px solid `#4a9eff` ring to all interactive elements |
@@ -58,7 +58,7 @@ This document records the accessibility implementation for the Harpocrates front
 | Criterion | Implementation |
 |-----------|----------------|
 | 4.1.2 Name, Role, Value | All interactive elements use native HTML semantics; `aria-pressed` on wallet button and tier tabs; `aria-current="page"` on active nav button; `aria-busy` on studio section and register button during processing |
-| 4.1.3 Status Messages | Progress messages use `aria-live="polite"` in both the `.sr-only` live region and the visible `#studio-status` paragraph; errors use `aria-live="assertive"` in the `.sr-only` alert region |
+| 4.1.3 Status Messages | Progress messages use `aria-live="polite"` in both the `.sr-only` `#studio-stage-heading` (an `<h3>`) and the visible `#studio-status` paragraph; errors use `aria-live="assertive"` in the `.sr-only` alert region. Stage focus restoration targets the concise heading, so a stage change announces the status instead of re-reading the page |
 
 ---
 
@@ -66,14 +66,17 @@ This document records the accessibility implementation for the Harpocrates front
 
 ### `src/hooks/useA11y.ts`
 
-Four exported hooks:
+Five exported hooks:
 
 ```
-useLiveRegion(politeness?)  →  { message, announce }
-useA11yStage(stage)         →  { statusLabel, isBusy }
-useFocusReturn(ref, bool)   →  void (side-effect: returns focus on false)
-useSkipLink()               →  { mainRef, handleSkip }
+useLiveRegion(politeness?)                 →  { message, announce }
+useA11yStage(stage)                        →  { statusLabel, isBusy }
+useFocusReturn(ref, bool)                  →  void (side-effect: returns focus on false)
+useSkipLink()                              →  { mainRef, handleSkip }
+useStageFocus(stage, statusRef, nextRef?)  →  void (side-effect: restores focus after a stage change)
 ```
+
+`useStageFocus` records the last focused element and only moves focus when a stage change removes or disables that control (for example, the Cancel button disappearing when a flow is cancelled). Once a package is `ready` it focuses the Register proof control; every other stage focuses the `.sr-only` `#studio-stage-heading`. Updates that do not change the stage, such as hash progress percentages, never move focus, and the heading is scoped so assistive technology does not re-announce the surrounding page.
 
 `useLiveRegion.announce` runs every message through `sanitizeAnnouncement` before storing it in state. The sanitiser applies four regex passes in order:
 
@@ -96,6 +99,7 @@ Two hidden live regions are rendered unconditionally before `<main>`:
 - Progress messages (hashing, embedding, proving, ready) → `liveStatus.announce()` → polite region  
 - Error messages (network, steganography, registration, wallet) → `liveAlert.announce()` → assertive region  
 - The visible status `<p>` in the studio header also carries `role="status" aria-live="polite" aria-atomic="true"` as a secondary announcement path
+- Replacing the selected file in Evidence Studio immediately clears stale proof, registration, and verification badges (`StudioView.tsx` + `useEvidence.ts`) and renders a dedicated privacy-safe `.studio-state-notice` (`role="status" aria-live="polite" aria-atomic="true"`) explaining that prior verification state was cleared until the new file is verified or registered
 
 ---
 
@@ -380,12 +384,40 @@ The evidence data `<dl>` has `aria-label="Evidence data"` so screen readers can 
 
 Each nav button (`Evidence`, `Verify`, `Batch Workspace`) has `aria-current="page"` when its view is active.
 
+## Verification Detail Explorer Accessibility
+
+The verification portal (`VerifyView.tsx`) includes a keyboard-accessible detail explorer component (`VerificationDetailExplorer.tsx`) providing inspection of backend observations, public-input checks, and Soroban on-chain records:
+
+1. **Meaningful Heading Hierarchy:** Structured with an `<h3>` container heading ("Verification Detail Explorer") followed by `<h4>` section headings for "Public-Input Checks", "Chain Observations", and "Trust Decisions & Reasons".
+2. **Accessible Disclosure Controls:** Each section header contains a `<button>` trigger with explicit `aria-expanded` and `aria-controls` referencing its target panel. An overarching "Expand all" / "Collapse all" control also maintains `aria-expanded` status.
+3. **Region Landmark Association:** Each expandable panel is wrapped in `<div role="region" aria-labelledby="section-header-id">` allowing screen reader users to jump between sections and identify the context of active panels.
+4. **Focus Order Preservation:** Inactive / collapsed panels use the HTML `hidden` attribute. Collapsed content is fully removed from the accessibility and sequential tab focus tree, preventing keyboard traps and maintaining predictable focus order.
+5. **Visible Focus Appearance:** Interactive buttons and disclosure headers have custom `:focus-visible` styling (`outline: 2px solid #4a9eff; outline-offset: 2px`).
+6. **Privacy Boundaries:** Hashes are formatted with `shortHash` or canonical hex prefixes without rendering raw proof witnesses, credentials, or private media fixtures.
+
+## Verification Result Tabs Accessibility
+
+The verification result perspectives component (`VerificationResultTabs.tsx`) implements the WAI-ARIA `tablist` / `tab` / `tabpanel` pattern:
+
+1. **Direct ARIA Ownership:** Every `<button role="tab">` is rendered as a direct child of `<div role="tablist" aria-label="Verification result perspectives">` with no intermediate non-presentational wrapper elements, satisfying `aria-required-children`.
+2. **Roving Tabindex & Keyboard Navigation:** Only the active tab carries `tabIndex={0}` and `aria-selected="true"`; inactive tabs carry `tabIndex={-1}` and `aria-selected="false"`. `ArrowRight` / `ArrowDown` advance (wrapping at the end), `ArrowLeft` / `ArrowUp` move backward (wrapping at the start), and `Home` / `End` jump to the first and last tabs while moving focus.
+3. **Panel Association:** The active `<div role="tabpanel" tabIndex={0}>` is linked to its controlling tab via matching `id` / `aria-controls` and `aria-labelledby` attributes.
+4. **Automated Verification:** `VerificationResultTabs.test.tsx` verifies direct-child ownership, arrow/`Home`/`End` keyboard navigation, statement-identity state reset, and `axe-core` WCAG 2.2 AA compliance (including a negative regression check that invalid child roles inside a `tablist` fail `aria-required-children`).
+
 ---
 
 ## Files Changed
 
 | File | Change |
 |------|--------|
+| `src/components/VerificationResultTabs.tsx` | Updated: rendered `role="tab"` buttons as direct children of `role="tablist"` to satisfy the ARIA tablist ownership model |
+| `src/components/VerificationResultTabs.test.tsx` | New: component tests for direct-child tablist ownership, arrow/`Home`/`End` roving-focus navigation, identity reset, and `axe-core` compliance |
+| `src/components/VerificationDetailExplorer.tsx` | New: keyboard-accessible verification detail explorer with expandable disclosure regions |
+| `src/components/VerificationDetailExplorer.test.tsx` | New: unit and keyboard navigation tests for headings, ARIA disclosure states, and focus order |
+| `src/views/VerifyView.tsx` | Updated: integrated `VerificationDetailExplorer` with reactive status, chain records, and boundary checks |
+| `src/services/verificationFlow.ts` | Updated: exposed `buildVerificationDetails` and structured public-input, chain-observation, and trust-reason models |
+| `src/services/verificationFlow.test.ts` | New: comprehensive unit test coverage for confirmed, revoked, expired, metadata-mismatch, and offline verification details |
+| `src/App.css` | Updated: accessible styles for explorer containers, focus states, and badges |
 | `src/a11y.axe.test.tsx` | Updated: renders `BatchVerificationWorkspace` in idle, in-progress and completed states against a scripted `BatchVerifier` |
 | `src/components/BatchVerificationWorkspace.tsx` | Updated: file input is a labelled sibling of the dropzone instead of nested inside its `role="button"` (axe `nested-interactive`); filter tab group carries `role="group"` (axe `aria-prohibited-attr`) |
 | `src/components/BatchVerificationWorkspace.test.tsx` | Updated: file-input lookups target the input element directly |

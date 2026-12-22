@@ -19,7 +19,7 @@ use super::*;
 #[cfg(test)]
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, testutils::Events as _, Address, Bytes, Env,
-    IntoVal, Symbol, Val, Vec as SorobanVec,
+    Vec as SorobanVec,
 };
 
 // ---------------------------------------------------------------------------
@@ -197,6 +197,7 @@ fn lifecycle_source_emits_history() {
 
     client.init(&admin);
     client.register_source(&source, &b32(&env, 0x22), &b32(&env, 0x23), &proof_id);
+    let events = env.events().all();
 
     assert_eq!(client.get_proof_history_count(&proof_id), 1);
     let history = collect_history(&env, &client, &proof_id);
@@ -209,28 +210,21 @@ fn lifecycle_source_emits_history() {
     assert_eq!(history.get(0).unwrap().reason_code, TIER_CONSISTENT_SOURCE);
 
     // Registration has one stable observable order: ProofRegistered first,
-    // then its append-only lifecycle history entry. This also guards the
-    // batch path, which uses the same save_record helper.
-    let events = env.events().all();
-    assert_eq!(events.events().len(), 2);
-    let registration_topics: SorobanVec<Val> = events.events().get(0).unwrap().1.clone();
-    let history_topics: SorobanVec<Val> = events.events().get(1).unwrap().1.clone();
-    assert_eq!(
-        registration_topics.get(0).unwrap().try_into_val::<Symbol>(&env).unwrap(),
-        Symbol::new(&env, "proof")
-    );
-    assert_eq!(
-        registration_topics.get(1).unwrap().try_into_val::<Symbol>(&env).unwrap(),
-        Symbol::new(&env, "reg")
-    );
-    assert_eq!(
-        history_topics.get(0).unwrap().try_into_val::<Symbol>(&env).unwrap(),
-        Symbol::new(&env, "proof")
-    );
-    assert_eq!(
-        history_topics.get(1).unwrap().try_into_val::<Symbol>(&env).unwrap(),
-        Symbol::new(&env, "history")
-    );
+    // then its append-only lifecycle history entry, followed by its default
+    // V1 metadata envelope binding. This also guards the batch path, which
+    // uses the same save_record helper.
+    let raw_events = events.events();
+    assert_eq!(raw_events.len(), 3);
+    let registration_topics = event_test_utils::symbol_topics(&raw_events[0]);
+    let history_topics = event_test_utils::symbol_topics(&raw_events[1]);
+    let envelope_topics = event_test_utils::symbol_topics(&raw_events[2]);
+    assert_eq!(registration_topics[0].as_str(), "proof");
+    assert_eq!(registration_topics[1].as_str(), "reg");
+    assert_eq!(history_topics[0].as_str(), "proof");
+    assert_eq!(history_topics[1].as_str(), "history");
+    assert_eq!(envelope_topics[0].as_str(), "metadata");
+    assert_eq!(envelope_topics[1].as_str(), "envelope");
+    assert_eq!(envelope_topics[2].as_str(), "bound");
 }
 
 #[test]
@@ -624,7 +618,9 @@ fn history_reads_for_unknown_proof_id_fail_cleanly() {
     assert_eq!(client.get_proof_history_count(&unknown_proof_id), 0);
     assert!(client.get_proof_history_at(&unknown_proof_id, &0).is_none());
     assert!(client.get_proof_history_at(&unknown_proof_id, &1).is_none());
-    assert!(client.get_proof_history_at(&unknown_proof_id, &u32::MAX).is_none());
+    assert!(client
+        .get_proof_history_at(&unknown_proof_id, &u32::MAX)
+        .is_none());
 }
 
 #[test]
@@ -647,7 +643,9 @@ fn history_reads_at_index_equal_to_count_and_max_u32_fail_cleanly() {
     // Sequence numbers are 1-based (1..=count).
     // An index equal to count (if interpreted as 0-based offset, or beyond count):
     // index == count + 1 is beyond count:
-    assert!(client.get_proof_history_at(&proof_id, &(count + 1)).is_none());
+    assert!(client
+        .get_proof_history_at(&proof_id, &(count + 1))
+        .is_none());
     // Also index == 0 (0-indexed count or invalid 0 seq):
     assert!(client.get_proof_history_at(&proof_id, &0).is_none());
     // Large index / u32::MAX:
@@ -663,7 +661,9 @@ fn history_reads_at_index_equal_to_count_and_max_u32_fail_cleanly() {
     assert!(client.get_proof_history_at(&proof_id, &2).is_some());
 
     // Out of range:
-    assert!(client.get_proof_history_at(&proof_id, &(count2 + 1)).is_none());
+    assert!(client
+        .get_proof_history_at(&proof_id, &(count2 + 1))
+        .is_none());
     assert!(client.get_proof_history_at(&proof_id, &u32::MAX).is_none());
 }
 
@@ -691,11 +691,121 @@ fn history_reads_at_history_cap_fail_cleanly() {
 
     // First and last valid entries exist.
     assert!(client.get_proof_history_at(&proof_id, &1).is_some());
-    assert!(client.get_proof_history_at(&proof_id, &MAX_HISTORY_ENTRIES_PER_PROOF).is_some());
+    assert!(client
+        .get_proof_history_at(&proof_id, &MAX_HISTORY_ENTRIES_PER_PROOF)
+        .is_some());
 
     // Out of range at cap:
     assert!(client.get_proof_history_at(&proof_id, &0).is_none());
-    assert!(client.get_proof_history_at(&proof_id, &(MAX_HISTORY_ENTRIES_PER_PROOF + 1)).is_none());
+    assert!(client
+        .get_proof_history_at(&proof_id, &(MAX_HISTORY_ENTRIES_PER_PROOF + 1))
+        .is_none());
     assert!(client.get_proof_history_at(&proof_id, &u32::MAX).is_none());
 }
 
+#[test]
+fn lifecycle_expiry_event_contains_proof_reason_and_admin() {
+    use soroban_sdk::xdr::ContractEventBody;
+    use soroban_sdk::{Map, Symbol, TryFromVal, TryIntoVal, Val};
+
+    let (env, contract_id, admin) = init_registry();
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    let source = Address::generate(&env);
+    let proof_id = b32(&env, 0xD1);
+    client.register_source(&source, &b32(&env, 0xD2), &b32(&env, 0xD3), &proof_id);
+    client.expire_proof(&admin, &proof_id, &255);
+
+    let events = env.events().all();
+    let raw = events.events();
+    assert_eq!(raw.len(), 2);
+    assert_eq!(
+        event_test_utils::count_events(&env, &["proof", "history"]),
+        1
+    );
+    assert_eq!(
+        event_test_utils::count_events(&env, &["proof", "expire"]),
+        1
+    );
+    let ContractEventBody::V0(body) = &raw[1].body;
+    let topic = Val::try_from_val(&env, body.topics.get(2).unwrap()).unwrap();
+    let emitted_id: BytesN<32> = topic.try_into_val(&env).unwrap();
+    assert_eq!(emitted_id, proof_id);
+    let data: Map<Symbol, Val> = body.data.clone().try_into_val(&env).unwrap();
+    let actor: Address = data
+        .get(Symbol::new(&env, "admin"))
+        .unwrap()
+        .try_into_val(&env)
+        .unwrap();
+    assert_eq!(actor, admin);
+    assert_eq!(data.len(), 2);
+    assert_eq!(
+        event_test_utils::event_u32_field(&raw[1], "reason_code"),
+        Some(255)
+    );
+    assert_eq!(
+        client.get_proof_status(&proof_id),
+        ProofVerificationStatus::Expired
+    );
+    assert_eq!(client.get_proof_history_count(&proof_id), 2);
+
+    assert_eq!(
+        client.try_expire_proof(&admin, &proof_id, &1),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            RegistryError::AlreadyExpired as u32
+        )))
+    );
+    assert_eq!(env.events().all().events().len(), 0);
+    assert_eq!(client.get_proof_history_count(&proof_id), 2);
+}
+
+#[test]
+fn lifecycle_revoked_proof_cannot_expire() {
+    let (env, contract_id, admin) = init_registry();
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    let source = Address::generate(&env);
+    let proof_id = b32(&env, 0xE1);
+    client.register_source(&source, &b32(&env, 0xE2), &b32(&env, 0xE3), &proof_id);
+    client.revoke_proof(&admin, &proof_id);
+
+    assert_eq!(
+        client.try_expire_proof(&admin, &proof_id, &1),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            RegistryError::ProofAlreadyRevoked as u32
+        )))
+    );
+    assert_eq!(env.events().all().events().len(), 0);
+    assert_eq!(
+        client.get_proof_status(&proof_id),
+        ProofVerificationStatus::Revoked
+    );
+    assert_eq!(client.get_proof_history_count(&proof_id), 2);
+}
+
+#[test]
+fn lifecycle_expiry_rejects_invalid_reason_and_non_admin_atomically() {
+    let (env, contract_id, admin) = init_registry();
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    let source = Address::generate(&env);
+    let proof_id = b32(&env, 0xF1);
+    client.register_source(&source, &b32(&env, 0xF2), &b32(&env, 0xF3), &proof_id);
+
+    assert_eq!(
+        client.try_expire_proof(&source, &proof_id, &1),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            RegistryError::Unauthorized as u32
+        )))
+    );
+    assert_eq!(env.events().all().events().len(), 0);
+    assert_eq!(
+        client.try_expire_proof(&admin, &proof_id, &256),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            RegistryError::InvalidReasonCode as u32
+        )))
+    );
+    assert_eq!(env.events().all().events().len(), 0);
+    assert_eq!(
+        client.get_proof_status(&proof_id),
+        ProofVerificationStatus::Valid
+    );
+    assert_eq!(client.get_proof_history_count(&proof_id), 1);
+}

@@ -534,3 +534,128 @@ def test_count_and_purge_share_predicate(monkeypatch):
 
     assert len(executed) == 2
     assert all(db.EXPIRED_EVENTS_PREDICATE_SQL in sql for sql in executed)
+
+
+def test_idempotency_count_and_purge_share_predicate_and_clamp_batch(monkeypatch):
+    import idempotency
+
+    executed: list[tuple[str, object]] = []
+
+    class _Cursor:
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchone(self):
+            return {"expired": 4, "deleted": 2}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Conn:
+        def cursor(self):
+            return _Cursor()
+
+        def commit(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(idempotency, "_db_available", lambda: True)
+    monkeypatch.setattr(idempotency, "get_connection", lambda: _Conn())
+
+    assert idempotency.count_expired_idempotency_records() == 4
+    assert idempotency.purge_expired_idempotency_records(batch_size=0) == 2
+    assert idempotency.purge_expired_idempotency_records(batch_size=999999) == 2
+
+    assert len(executed) == 3
+    assert all(idempotency.EXPIRED_IDEMPOTENCY_PREDICATE_SQL in sql for sql, _ in executed)
+    assert "status != 'PENDING'" in idempotency.EXPIRED_IDEMPOTENCY_PREDICATE_SQL
+    assert "expires_at <= now()" in idempotency.EXPIRED_IDEMPOTENCY_PREDICATE_SQL
+    assert executed[1][1] == (1,)
+    assert executed[2][1] == (idempotency.IDEMPOTENCY_PURGE_BATCH_MAX_SIZE,)
+
+
+def test_idempotency_count_and_purge_noop_without_db(monkeypatch):
+    import idempotency
+
+    monkeypatch.setattr(idempotency, "_db_available", lambda: False)
+    assert idempotency.count_expired_idempotency_records() == 0
+    assert idempotency.purge_expired_idempotency_records(batch_size=50) == 0
+
+
+def test_retention_worker_purges_expired_idempotency_records_in_batches(monkeypatch):
+    worker = RetentionWorker(interval_seconds=60, batch_size=50)
+    mock_storage = MagicMock()
+    mock_storage.sweep_job_files.return_value = 0
+    monkeypatch.setitem(sys.modules, "storage", mock_storage)
+    monkeypatch.delenv("HARPOCRATES_RETENTION_DRY_RUN", raising=False)
+
+    with patch("retention.purge_expired_events", return_value=[]), \
+         patch("idempotency.purge_expired_idempotency_records", side_effect=[50, 12]) as mock_idem_purge, \
+         patch("retention.log_structured") as mock_log:
+        worker._purge()
+
+    assert mock_idem_purge.call_count == 2
+    mock_idem_purge.assert_called_with(batch_size=50)
+    logs = [
+        c.args[2] for c in mock_log.call_args_list
+        if len(c.args) >= 3 and isinstance(c.args[2], dict) and c.args[2].get("event") == "retention_idempotency_records_purged"
+    ]
+    assert [entry["count"] for entry in logs] == [50, 12]
+
+
+def test_retention_worker_dry_run_reports_idempotency_without_deleting(monkeypatch):
+    worker = RetentionWorker(interval_seconds=60, batch_size=50)
+    monkeypatch.setenv("HARPOCRATES_RETENTION_DRY_RUN", "true")
+
+    with patch("retention.count_expired_events", return_value=0), \
+         patch("idempotency.count_expired_idempotency_records", return_value=7) as mock_idem_count, \
+         patch("idempotency.purge_expired_idempotency_records") as mock_idem_purge, \
+         patch("retention.log_structured") as mock_log:
+        worker._purge()
+
+    mock_idem_count.assert_called_once()
+    mock_idem_purge.assert_not_called()
+    logs = [
+        c.args[2] for c in mock_log.call_args_list
+        if len(c.args) >= 3 and isinstance(c.args[2], dict) and c.args[2].get("event") == "retention_idempotency_records_dry_run"
+    ]
+    assert logs == [{"event": "retention_idempotency_records_dry_run", "eligible_count": 7}]
+
+
+def test_retention_worker_idempotency_errors_logged_without_raising(monkeypatch):
+    worker = RetentionWorker(interval_seconds=60, batch_size=50)
+    mock_storage = MagicMock()
+    mock_storage.sweep_job_files.return_value = 0
+    monkeypatch.setitem(sys.modules, "storage", mock_storage)
+
+    # Real mode error
+    monkeypatch.delenv("HARPOCRATES_RETENTION_DRY_RUN", raising=False)
+    with patch("retention.purge_expired_events", return_value=[]), \
+         patch("idempotency.purge_expired_idempotency_records", side_effect=RuntimeError("db down")), \
+         patch("retention.log_structured") as mock_log:
+        worker._purge()
+    err_logs = [
+        c.args[2] for c in mock_log.call_args_list
+        if len(c.args) >= 3 and isinstance(c.args[2], dict) and c.args[2].get("event") == "retention_idempotency_records_error"
+    ]
+    assert err_logs == [{"event": "retention_idempotency_records_error", "error_type": "RuntimeError"}]
+
+    # Dry-run mode error
+    monkeypatch.setenv("HARPOCRATES_RETENTION_DRY_RUN", "true")
+    with patch("retention.count_expired_events", return_value=0), \
+         patch("idempotency.count_expired_idempotency_records", side_effect=RuntimeError("db down")), \
+         patch("retention.log_structured") as mock_log:
+        worker._purge()
+    err_logs = [
+        c.args[2] for c in mock_log.call_args_list
+        if len(c.args) >= 3 and isinstance(c.args[2], dict) and c.args[2].get("event") == "retention_idempotency_records_error"
+    ]
+    assert err_logs == [{"event": "retention_idempotency_records_error", "error_type": "RuntimeError"}]

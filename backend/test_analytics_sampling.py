@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 backend_dir = str(Path(__file__).resolve().parent)
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
+from analytics.config import SamplingConfig, load_analytics_config
 from analytics.sampling import (
     SAMPLING_DOMAIN_VERSION,
     Sampler,
@@ -174,6 +177,13 @@ class TestDeterministicSampleDecision(unittest.TestCase):
         self.assertEqual(deterministic_sample_decision(tok, 1.001, bucket_max=1_000_000), (True, 1_000_000))
         self.assertEqual(deterministic_sample_decision(tok, 99.0, bucket_max=100), (True, 100))
 
+    def test_non_finite_rates_rejected(self) -> None:
+        """Assert nan, inf, and -inf raise ValueError in deterministic_sample_decision."""
+        tok = "st-v1:40c95a82"
+        for bad_rate in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                deterministic_sample_decision(tok, bad_rate)
+
     def test_bucket_max_clamping(self) -> None:
         """Assert bucket_max < 1 is clamped to 1 without division-by-zero errors."""
         tok = "st-v1:40c95a82"
@@ -227,11 +237,16 @@ class TestSampler(unittest.TestCase):
         self.assertEqual(sampler.bucket_max, 50_000)
 
     def test_sampler_invalid_default_rate_raises(self) -> None:
-        """Assert invalid default_rate (< 0.0 or > 1.0) raises ValueError."""
-        with self.assertRaises(ValueError):
-            Sampler(default_rate=-0.01)
-        with self.assertRaises(ValueError):
-            Sampler(default_rate=1.01)
+        """Assert invalid default_rate (< 0.0, > 1.0, or non-finite) raises ValueError."""
+        for bad_rate in (-0.01, 1.01, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                Sampler(default_rate=bad_rate)
+
+    def test_sampler_invalid_allowlist_override_rate_raises(self) -> None:
+        """Assert non-finite or out-of-range allowlist_overrides raise ValueError."""
+        for bad_rate in (-0.1, 1.1, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                Sampler(allowlist_overrides={"evt": bad_rate})
 
     def test_sampler_decide_determinism(self) -> None:
         """Assert Sampler.decide returns the exact same decision for the same inputs."""
@@ -380,6 +395,44 @@ class TestSampler(unittest.TestCase):
         if decision.reason:
             self.assertNotIn(sensitive_account, decision.reason)
             self.assertNotIn(sensitive_session, decision.reason)
+
+
+class TestSamplingConfigNonFinite(unittest.TestCase):
+    """Tests for rejecting non-finite sampling rates in configuration."""
+
+    def test_sampling_config_rejects_non_finite_rates(self) -> None:
+        """Assert SamplingConfig rejects nan, inf, and -inf in default_rate and overrides."""
+        for bad_rate in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                SamplingConfig(default_rate=bad_rate)
+            with self.assertRaises(ValueError):
+                SamplingConfig(allowlist_overrides={"evt": bad_rate})
+
+    def test_load_analytics_config_non_finite_env_falls_back_and_warns(self) -> None:
+        """Assert non-finite ANALYTICS_SAMPLING_RATE falls back to 1.0 and logs a privacy-safe warning."""
+        for raw_val in ("nan", "NaN", "inf", "-inf", "+Infinity", "secret_token_not_a_float"):
+            with mock.patch.dict(os.environ, {"ANALYTICS_SAMPLING_RATE": raw_val}, clear=False):
+                with self.assertLogs("analytics.config", level="WARNING") as cm:
+                    cfg = load_analytics_config()
+            self.assertEqual(cfg.sampling.default_rate, 1.0)
+            self.assertTrue(any("ANALYTICS_SAMPLING_RATE" in msg for msg in cm.output))
+            for msg in cm.output:
+                self.assertNotIn(raw_val, msg)
+
+    def test_load_analytics_config_valid_and_empty_env_no_warning(self) -> None:
+        """Assert valid finite or empty ANALYTICS_SAMPLING_RATE behaves as documented without warning."""
+        with mock.patch.dict(os.environ, {"ANALYTICS_SAMPLING_RATE": "0.25"}, clear=False):
+            cfg = load_analytics_config()
+            self.assertEqual(cfg.sampling.default_rate, 0.25)
+
+        with mock.patch.dict(os.environ, {"ANALYTICS_SAMPLING_RATE": ""}, clear=False):
+            cfg = load_analytics_config()
+            self.assertEqual(cfg.sampling.default_rate, 1.0)
+
+    def test_load_analytics_config_override_rejects_non_finite(self) -> None:
+        """Assert programmatic sampling overrides reject non-finite rates."""
+        with self.assertRaises(ValueError):
+            load_analytics_config(sampling={"default_rate": float("nan")})
 
 
 if __name__ == "__main__":

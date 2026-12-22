@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
+import { canonicalJson, sha256 } from './hashing.js'
 
 /**
  * Metadata validation rules shared across the Harpocrates protocol.
@@ -73,11 +74,11 @@ export function validateMetadata(value: unknown): HarpocratesMetadata {
 
 /**
  * Compute a canonical SHA-256 hash of a metadata object.
- * Identical to the backend `canonical_metadata_hash` function.
+ * Identical to the backend `canonical_metadata_hash` function and pinned by
+ * `devx/fixtures/canonical-json/vectors.json`.
  */
 export function canonicalMetadataHash(metadata: HarpocratesMetadata): string {
-  const canonical = JSON.stringify(metadata, Object.keys(metadata).sort())
-  return createHash('sha256').update(canonical).digest('hex')
+  return sha256(canonicalJson(metadata))
 }
 
 /**

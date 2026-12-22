@@ -58,27 +58,27 @@
     {
       "component": "frontend",
       "path": "frontend/src/harpocratesRegistry.ts",
-      "sha256": "f2ae43d5404c62047b5be923f3c61543dec1220f3f17f0970474b4fbf034c365"
+      "sha256": "9d45045149c5d2966f000717e733c880232417ca664bde9a5927ee57cec7c8ee"
     },
     {
       "component": "frontend",
       "path": "frontend/src/releaseCompatibility.ts",
-      "sha256": "41b1b2f29348136d9b46a2c5698a44e741f774cf07d187aebd4eefee30fc5a15"
+      "sha256": "192c5fb475cab9d8e5e9b990e754e253cf36f176ca1c0611f2b6912c6f1c9141"
     },
     {
       "component": "backend",
       "path": "backend/app.py",
-      "sha256": "e670dd27d3e8edb70b002ae54b5a02de81bbcdc90e33e160b566b5707b37cb5b"
+      "sha256": "2fd67c75f755b2c74f60042a2537697ab81f55d69d72c16e6bbdf7d097537816"
     },
     {
       "component": "backend",
       "path": "backend/config.py",
-      "sha256": "f8b2bf2af0db5c710989ced8e3b32756e9b000ed5d60cb21c341f963e2cca8be"
+      "sha256": "b234197791bd9cfa01824bda89941d73fac2d8a96d159fc2b9f6c0c27bdb0d8c"
     },
     {
       "component": "backend",
       "path": "backend/metrics.py",
-      "sha256": "a44c8ee413804dde997bec98356c73054316c49ed1a886c62a5627c812b33b55"
+      "sha256": "48f51348e0c07f8acab5f8a2dbb274f17c63c7053e9cce5e619cc08b62e5a262"
     },
     {
       "component": "circuit",
@@ -88,7 +88,7 @@
     {
       "component": "circuit",
       "path": "zk/noir/silent_witness/src/main.nr",
-      "sha256": "a418b2f1eea19a54901b019afb6a42fa96e1616ba608e4ede587a32c1b2c918c"
+      "sha256": "69530aeda5ea348b05e41b63275deb50bc5f51c990ba564f23bca9db8ca8c704"
     },
     {
       "component": "verifier",
@@ -98,7 +98,7 @@
     {
       "component": "registry",
       "path": "contracts/contracts/harpocrates-registry/src/lib.rs",
-      "sha256": "8838973544987a863f4a268759322bb2bab03a2fdf79c111568d3c65f794e255"
+      "sha256": "909af92cc2ed9d77512277fcb62a33f529c43ff7d0ccc278805169e500548cf4"
     },
     {
       "component": "registry",

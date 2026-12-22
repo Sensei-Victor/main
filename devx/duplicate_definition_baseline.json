@@ -1,0 +1,90 @@
+{
+  "format": "harpocrates.duplicate-top-level-definitions-baseline",
+  "schema_version": 1,
+  "entries": [
+    {
+      "path": "backend/stego.py",
+      "language": "python",
+      "name": "_get_stego_pool",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "backend/stego.py",
+      "language": "python",
+      "name": "_init_stego_worker",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "backend/stego.py",
+      "language": "python",
+      "name": "_reset_stego_pool",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/harpocratesRegistry.ts",
+      "language": "typescript",
+      "name": "getVerifierState",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/lib/localization/boundary.ts",
+      "language": "typescript",
+      "name": "validateDeployment",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/noirClient.ts",
+      "language": "typescript",
+      "name": "bytesToHex",
+      "count": 3,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/noirClient.ts",
+      "language": "typescript",
+      "name": "loadAggregatorCircuit",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/noirClient.ts",
+      "language": "typescript",
+      "name": "loadAggregatorHelperCircuit",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/noirClient.ts",
+      "language": "typescript",
+      "name": "loadCircuit",
+      "count": 3,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/noirClient.ts",
+      "language": "typescript",
+      "name": "loadHelperCircuit",
+      "count": 3,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "frontend/src/noirClient.ts",
+      "language": "typescript",
+      "name": "loadMainCircuit",
+      "count": 3,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    },
+    {
+      "path": "zk/tools/test_artifact_manifest.py",
+      "language": "python",
+      "name": "test_findings_are_deterministically_ordered",
+      "count": 2,
+      "reason": "Pre-existing duplicate tracked in #1785; the later definition silently wins."
+    }
+  ]
+}

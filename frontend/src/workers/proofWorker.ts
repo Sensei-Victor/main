@@ -19,6 +19,11 @@ function zero(buf: ArrayBuffer) {
   new Uint8Array(buf).fill(0)
 }
 
+function zeroInput(input: TransferableProofInput) {
+  zero(input.credentialSecret)
+  zero(input.nullifierSecret)
+}
+
 async function handleGenerate(requestId: string, input: TransferableProofInput) {
   if (activeRequestId !== null) {
     post({ type: 'ERROR', requestId, code: 'BUSY', message: 'A proof is already being generated.' })
@@ -63,6 +68,7 @@ async function handleGenerate(requestId: string, input: TransferableProofInput) 
           invalid_input: 'INVALID_INPUT',
           unsupported_input_schema: 'UNSUPPORTED_INPUT_SCHEMA',
           artifact_mismatch: 'ARTIFACT_MISMATCH',
+        artifact_unavailable: 'ARTIFACT_UNAVAILABLE',
           invalid_proof_output: 'INVALID_PROOF_OUTPUT',
           circuit_load_failed: 'CIRCUIT_LOAD_FAILED',
           proof_worker_memory_exceeded: 'MEMORY_LIMIT_EXCEEDED',

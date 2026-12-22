@@ -58,4 +58,39 @@ describe('versioned browser proving boundary', () => {
     }
     expect(fetchArtifact).not.toHaveBeenCalled()
   })
+
+  it('reads circuit artifacts through the bounded reader and clears cached promises on failure', async () => {
+    vi.resetModules()
+    const { generateSilentWitnessProof: freshGenerate } = await import('./noirClient')
+
+    let attempt = 0
+    const jsonSpy = vi.fn(async () => helper)
+    const fetchArtifact = vi.fn(async (path: string) => {
+      attempt += 1
+      if (attempt <= 2) {
+        return {
+          ok: true,
+          headers: new Headers({ 'content-length': String(Number.MAX_SAFE_INTEGER) }),
+          json: jsonSpy,
+        }
+      }
+      return {
+        ok: true,
+        json: async () => path.includes('helper') ? helper : main,
+      }
+    })
+    vi.stubGlobal('fetch', fetchArtifact)
+
+    await expect(freshGenerate({ ...input, verifierScope: '7' })).rejects.toThrowError(
+      new CircuitInputError('proof_worker_memory_exceeded'),
+    )
+    expect(jsonSpy).not.toHaveBeenCalled()
+    expect(fetchArtifact).toHaveBeenCalledTimes(2)
+
+    // Subsequent call must retry because the failed cached promises were cleared.
+    await expect(freshGenerate({ ...input, verifierScope: '7' })).rejects.toThrowError(
+      new CircuitInputError('unsupported_input_schema'),
+    )
+    expect(fetchArtifact).toHaveBeenCalledTimes(4)
+  })
 })

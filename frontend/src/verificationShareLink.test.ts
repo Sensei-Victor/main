@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { StrKey } from '@stellar/stellar-sdk'
 import {
   SHARE_LINK_PROTOCOL,
   SHARE_LINK_VERSION,
@@ -12,12 +13,15 @@ import {
   type VerificationShareLinkInput,
 } from './verificationShareLink'
 
+const VALID_CONTRACT_ID = StrKey.encodeContract(new Uint8Array(32).fill(1))
+const VALID_ACCOUNT_KEY = StrKey.encodeEd25519PublicKey(new Uint8Array(32).fill(2))
+
 const VALID_INPUT: VerificationShareLinkInput = {
   videoHash: 'a'.repeat(64),
   proofId: 'b'.repeat(64),
   metadataHash: 'c'.repeat(64),
   network: 'Test SDF Network ; September 2015',
-  contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M',
+  contractId: VALID_CONTRACT_ID,
   transactionRef: 'd'.repeat(64),
   tier: 'silent',
 }
@@ -90,6 +94,28 @@ describe('createVerificationSharePayload', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.code).toBe('INVALID_FIELD')
+  })
+
+  it('rejects unknown network passphrases', () => {
+    const result = createVerificationSharePayload({
+      ...VALID_INPUT,
+      network: 'Custom Untrusted Network ; 2026',
+    })
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.code).toBe('INVALID_NETWORK')
+  })
+
+  it('rejects non-StrKey or non-contract contract IDs', () => {
+    for (const badContract of ['not-a-strkey', VALID_ACCOUNT_KEY, `${VALID_CONTRACT_ID.slice(0, -1)}A`]) {
+      const result = createVerificationSharePayload({
+        ...VALID_INPUT,
+        contractId: badContract,
+      })
+      expect(result.ok).toBe(false)
+      if (result.ok) return
+      expect(result.code).toBe('INVALID_CONTRACT_ID')
+    }
   })
 
   it('never includes secret-looking keys', () => {
@@ -219,5 +245,37 @@ describe('encode/decode + parse edge cases', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.message).not.toMatch(/seed|witness|nullifier|private key|mp4/i)
+  })
+
+  it('parse rejects links carrying an unknown network passphrase', () => {
+    const encoded = encodeVerificationSharePayload({
+      protocol: SHARE_LINK_PROTOCOL,
+      version: SHARE_LINK_VERSION,
+      videoHash: 'a'.repeat(64),
+      proofId: 'b'.repeat(64),
+      metadataHash: 'c'.repeat(64),
+      network: 'Evil Network ; 2099',
+      contractId: VALID_CONTRACT_ID,
+    })
+    const parsed = parseVerificationShareLink(`https://app.example/#verify?p=${encoded}`)
+    expect(parsed.ok).toBe(false)
+    if (parsed.ok) return
+    expect(parsed.code).toBe('INVALID_NETWORK')
+  })
+
+  it('parse rejects links carrying an invalid contract StrKey', () => {
+    const encoded = encodeVerificationSharePayload({
+      protocol: SHARE_LINK_PROTOCOL,
+      version: SHARE_LINK_VERSION,
+      videoHash: 'a'.repeat(64),
+      proofId: 'b'.repeat(64),
+      metadataHash: 'c'.repeat(64),
+      network: 'Test SDF Network ; September 2015',
+      contractId: VALID_ACCOUNT_KEY,
+    })
+    const parsed = parseVerificationShareLink(`https://app.example/#verify?p=${encoded}`)
+    expect(parsed.ok).toBe(false)
+    if (parsed.ok) return
+    expect(parsed.code).toBe('INVALID_CONTRACT_ID')
   })
 })

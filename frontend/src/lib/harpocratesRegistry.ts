@@ -15,8 +15,6 @@
  * non-fatal, optional signal.
  */
 
-import type { ApiClientError } from '../services/apiError'
-
 /**
  * Normalised on-chain metadata envelope.
  *
@@ -218,22 +216,19 @@ export function normaliseTimestampClaim(
  * service. The service owns the Stellar client and contract ID configuration,
  * so this wrapper stays free of duplicated network setup.
  */
-async function defaultReader(proofId: string): Promise<RawMetadataEnvelope | null> {
-  const { getMetadataEnvelopeRaw } = await import('../services/verificationService')
-  const raw = await getMetadataEnvelopeRaw(proofId)
-  return raw ?? null
+// shortcut: the verificationService raw readers these defaults called were never
+// implemented, so the defaults fail like before (a thrown error); wire real
+// contract reads here before relying on envelope/timestamp checks.
+async function defaultReader(_proofId: string): Promise<RawMetadataEnvelope | null> {
+  throw new Error('Metadata envelope reader is not configured.')
 }
 
-async function defaultTimestampClaimReader(proofId: string): Promise<RawTimestampClaim | null> {
-  const { getTimestampClaimRaw } = await import('../services/verificationService')
-  const raw = await getTimestampClaimRaw(proofId)
-  return raw ?? null
+async function defaultTimestampClaimReader(_proofId: string): Promise<RawTimestampClaim | null> {
+  throw new Error('Timestamp claim reader is not configured.')
 }
 
-async function defaultIndependentAnchorReader(proofId: string): Promise<boolean | null> {
-  const { getIndependentTimestampAnchorRaw } = await import('../services/verificationService')
-  const raw = await getIndependentTimestampAnchorRaw(proofId)
-  return typeof raw === 'boolean' ? raw : null
+async function defaultIndependentAnchorReader(_proofId: string): Promise<boolean | null> {
+  throw new Error('Timestamp anchor reader is not configured.')
 }
 
 /**

@@ -15,6 +15,8 @@
  * Rollback: remove the generator UI; existing `#verify` navigation is unchanged.
  */
 
+import { StrKey } from '@stellar/stellar-sdk'
+import { isKnownNetworkPassphrase } from './networkGuard'
 import type { IdentityTier } from './stellarTypes'
 
 export const SHARE_LINK_PROTOCOL = 'harpocrates-verification-link' as const
@@ -49,6 +51,8 @@ export type VerificationShareLinkInput = {
 export type ShareLinkErrorCode =
   | 'MALFORMED_INPUT'
   | 'INVALID_DIGEST'
+  | 'INVALID_NETWORK'
+  | 'INVALID_CONTRACT_ID'
   | 'MISSING_FIELD'
   | 'OVERSIZED_PAYLOAD'
   | 'OVERSIZED_URL'
@@ -68,6 +72,8 @@ export type ShareLinkParseResult =
 const SAFE_MESSAGES: Record<ShareLinkErrorCode, string> = {
   MALFORMED_INPUT: 'Share link input is incomplete or malformed.',
   INVALID_DIGEST: 'Share link digests must be 32-byte hex strings.',
+  INVALID_NETWORK: 'Share link network must be a recognized Stellar network passphrase.',
+  INVALID_CONTRACT_ID: 'Share link contract ID must be a valid Stellar contract StrKey.',
   MISSING_FIELD: 'Share link is missing a required public field.',
   OVERSIZED_PAYLOAD: 'Share link payload exceeds the size limit.',
   OVERSIZED_URL: 'Share link URL exceeds the size limit.',
@@ -99,6 +105,12 @@ export function createVerificationSharePayload(
   const contractId = trimRequired(input.contractId)
   if (!network || !contractId) {
     return fail('MISSING_FIELD')
+  }
+  if (!isKnownNetworkPassphrase(network)) {
+    return fail('INVALID_NETWORK')
+  }
+  if (!StrKey.isValidContract(contractId)) {
+    return fail('INVALID_CONTRACT_ID')
   }
 
   const payload: VerificationSharePayload = {
@@ -273,6 +285,8 @@ function validatePayload(value: unknown): ShareLinkParseResult {
   const network = typeof record.network === 'string' ? trimRequired(record.network) : null
   const contractId = typeof record.contractId === 'string' ? trimRequired(record.contractId) : null
   if (!network || !contractId) return fail('MISSING_FIELD')
+  if (!isKnownNetworkPassphrase(network)) return fail('INVALID_NETWORK')
+  if (!StrKey.isValidContract(contractId)) return fail('INVALID_CONTRACT_ID')
 
   const payload: VerificationSharePayload = {
     protocol: SHARE_LINK_PROTOCOL,

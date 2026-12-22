@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   assertDistinctInputOutputPaths,
   pathsResolveToSameFile,
   SameInputOutputPathError,
+  writeFileAtomic,
 } from '../src/path-guard.js'
 
 async function tryCreateSymlink(target: string, linkPath: string, type?: 'file' | 'dir' | 'junction'): Promise<boolean> {
@@ -155,5 +156,39 @@ describe('assertDistinctInputOutputPaths', () => {
     await expect(
       assertDistinctInputOutputPaths([{ flag: '--manifest', path: manifestPath }], undefined),
     ).resolves.toBeUndefined()
+  })
+})
+
+describe('writeFileAtomic', () => {
+  let workDir: string
+
+  beforeEach(async () => {
+    workDir = await mkdtemp(join(tmpdir(), 'harpocrates-atomic-write-'))
+  })
+
+  afterEach(async () => {
+    await rm(workDir, { recursive: true, force: true })
+  })
+
+  it('replaces an existing file and leaves no temporary sibling behind', async () => {
+    const outputPath = join(workDir, 'output.json')
+    await writeFile(outputPath, 'old-content', 'utf-8')
+
+    await writeFileAtomic(outputPath, 'new-content', 'utf-8')
+
+    expect(await readFile(outputPath, 'utf-8')).toBe('new-content')
+    expect(await readdir(workDir)).toEqual(['output.json'])
+  })
+
+  it('removes the temporary file and keeps the destination when rename fails', async () => {
+    const outputPath = join(workDir, 'output.json')
+    await mkdir(outputPath)
+    const sentinel = join(outputPath, 'sentinel.txt')
+    await writeFile(sentinel, 'keep-me', 'utf-8')
+
+    await expect(writeFileAtomic(outputPath, 'new-content', 'utf-8')).rejects.toThrow()
+
+    expect(await readFile(sentinel, 'utf-8')).toBe('keep-me')
+    expect(await readdir(workDir)).toEqual(['output.json'])
   })
 })

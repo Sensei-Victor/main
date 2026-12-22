@@ -161,6 +161,10 @@ describe('nginx.conf cache policy and security headers', () => {
             loc.headers.has(header),
             `Location [${loc.modifier} ${loc.pattern}] missing repeated security header: ${header}`
           ).toBe(true)
+          expect(
+            loc.headers.get(header),
+            `Location [${loc.modifier} ${loc.pattern}] drifted from server header: ${header}`
+          ).toBe(parsed.serverHeaders.get(header))
         }
       }
     })

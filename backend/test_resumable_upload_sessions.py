@@ -20,10 +20,12 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from admission import AdmissionController, AdmissionRejectedError, admit_verified_work
 from streaming_upload import (
     ContentHashMismatchError,
+    DEFAULT_MAX_SESSION_CHUNKS,
     ResumableUploadSessionStore,
     SessionAuthError,
     SessionNotFoundError,
     SessionStateError,
+    UploadSessionError,
 )
 
 
@@ -230,6 +232,42 @@ class TestResumableUploadSessionStore(unittest.TestCase):
                 session_token=token,
             )
 
+    def test_chunk_index_at_or_beyond_session_maximum_rejected_before_writing(self):
+        bounded_store = ResumableUploadSessionStore(
+            self.base_dir / "bounded-chunks",
+            master_key=self.master_key,
+            default_chunk_size=16,
+            default_max_size=1024,
+            max_chunks=2,
+        )
+        session, token = bounded_store.create_session(owner="GOWNER_MAX_CHUNKS")
+
+        for invalid_index in (2, 3):
+            with self.assertRaises(UploadSessionError) as ctx:
+                bounded_store.write_chunk(
+                    session.session_id,
+                    invalid_index,
+                    io.BytesIO(b"out-of-bounds"),
+                    session_token=token,
+                    owner="GOWNER_MAX_CHUNKS",
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.code, "INVALID_CHUNK_INDEX")
+            chunk_path = (
+                bounded_store.base_dir
+                / f"harpocrates-session-{session.session_id}"
+                / f"chunk-{invalid_index}.enc"
+            )
+            self.assertFalse(chunk_path.exists())
+
+        progress = bounded_store.get_progress(
+            session.session_id,
+            session_token=token,
+            owner="GOWNER_MAX_CHUNKS",
+        )
+        self.assertEqual(progress["receivedChunks"], [])
+        self.assertEqual(progress["totalBytes"], 0)
+
 
 class TestPreAdmissionVerification(unittest.TestCase):
     def test_admit_verified_work_enforces_backpressure_and_releases(self):
@@ -321,6 +359,87 @@ class TestPreAdmissionVerification(unittest.TestCase):
                     commit_res.get_json()["error"]["code"], "CONTENT_HASH_MISMATCH"
                 )
                 mock_acquire.assert_not_called()
+
+    def test_upload_chunk_route_returns_progress_and_bounds_chunk_index(self):
+        with patch.dict(
+            os.environ,
+            {
+                "RATELIMIT_ENABLED": "false",
+                "DATABASE_URL": "",
+                "NOIR_WORKER_ENABLED": "false",
+            },
+        ):
+            import app as app_module
+
+            flask_app = app_module.create_app()
+            flask_app.config["TESTING"] = True
+            client = flask_app.test_client()
+
+            create_res = client.post(
+                "/api/stego/upload-session",
+                json={"owner": "GOWNER_CHUNK_ROUTE"},
+            )
+            self.assertEqual(create_res.status_code, 200)
+            session_data = create_res.get_json()
+            session_id = session_data["sessionId"]
+            token = session_data["sessionToken"]
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "X-Upload-Owner": "GOWNER_CHUNK_ROUTE",
+            }
+
+            # Reject chunk indexes at or beyond the session maximum before writing.
+            for invalid_index in (DEFAULT_MAX_SESSION_CHUNKS, DEFAULT_MAX_SESSION_CHUNKS + 1):
+                oob_res = client.put(
+                    f"/api/stego/upload-session/{session_id}/chunk/{invalid_index}",
+                    data={"chunk": (io.BytesIO(b"too-high"), "oob.bin")},
+                    content_type="multipart/form-data",
+                    headers={**headers, "X-Declared-Size": "999"},
+                )
+                self.assertEqual(oob_res.status_code, 400)
+                self.assertEqual(oob_res.get_json()["error"]["code"], "INVALID_CHUNK_INDEX")
+
+            # Verify no chunk or declared size was written by the rejected requests.
+            status_before = client.get(
+                f"/api/stego/upload-session/{session_id}", headers=headers
+            )
+            self.assertEqual(status_before.status_code, 200)
+            self.assertEqual(status_before.get_json()["receivedChunks"], [])
+            self.assertEqual(status_before.get_json()["totalBytes"], 0)
+            self.assertIsNone(status_before.get_json()["expectedSize"])
+
+            # Valid chunks return index, byte count, computed SHA-256, and cumulative totalBytes.
+            part0 = b"synthetic-chunk-zero"
+            part1 = b"synthetic-chunk-one-payload"
+            res0 = client.put(
+                f"/api/stego/upload-session/{session_id}/chunk/0",
+                data={"chunk": (io.BytesIO(part0), "chunk0.bin")},
+                content_type="multipart/form-data",
+                headers=headers,
+            )
+            self.assertEqual(res0.status_code, 200)
+            body0 = res0.get_json()
+            self.assertEqual(body0["ok"], True)
+            self.assertEqual(body0["chunkIndex"], 0)
+            self.assertEqual(body0["bytes"], len(part0))
+            self.assertEqual(body0["sha256"], hashlib.sha256(part0).hexdigest())
+            self.assertEqual(body0["totalBytes"], len(part0))
+            self.assertEqual(body0["encrypted"], True)
+
+            res1 = client.put(
+                f"/api/stego/upload-session/{session_id}/chunk/1",
+                data={"chunk": (io.BytesIO(part1), "chunk1.bin")},
+                content_type="multipart/form-data",
+                headers=headers,
+            )
+            self.assertEqual(res1.status_code, 200)
+            body1 = res1.get_json()
+            self.assertEqual(body1["ok"], True)
+            self.assertEqual(body1["chunkIndex"], 1)
+            self.assertEqual(body1["bytes"], len(part1))
+            self.assertEqual(body1["sha256"], hashlib.sha256(part1).hexdigest())
+            self.assertEqual(body1["totalBytes"], len(part0) + len(part1))
+            self.assertEqual(body1["encrypted"], True)
 
 
 if __name__ == "__main__":

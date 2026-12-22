@@ -12,8 +12,8 @@
 // # Output
 //
 // For each batch element i (i = 0..MAX_AGGREGATION_SIZE-1):
-//   credential_root_i  – Pedersen(credential_secret)
-//   nullifier_i        – Pedersen(credential_secret, nullifier_secret, video_hash_hi_i, video_hash_lo_i)
+//   credential_root_i  - Pedersen(credential_secret)
+//   nullifier_i        - Pedersen(credential_secret, nullifier_secret, video_hash_hi_i, video_hash_lo_i)
 //
 // All credential_root outputs are identical (same identity).
 // =============================================================================

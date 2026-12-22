@@ -36,7 +36,10 @@ All paths share the same two containers:
 | `REGISTER_API_KEY_PREVIOUS` | — | Optional old key accepted during a zero-downtime rotation |
 | `REGISTER_API_KEY_PREVIOUS_EXPIRES` | — | Optional expiry for the previous key; remove the previous key after migration |
 | `NOIR_WORKER_ENABLED` | — | Default `false`; keep off unless running a dedicated prover |
-| `NOIR_PROOF_TIMEOUT_SECONDS` | — | Default `180` |
+| `NOIR_PROOF_TIMEOUT_SECONDS` | — | Default `180` (validated at startup: `1`–`3600`) |
+| `STEGO_MEMORY_LIMIT_BYTES` | — | Default `536870912` (validated at startup: `16777216`–`17179869184`) |
+| `STEGO_CPU_LIMIT_SECONDS` | — | Default `60` (validated at startup: `1`–`3600`) |
+| `STEGO_POOL_MAX_WORKERS` | — | Default `4` (validated at startup: `1`–`64`) |
 
 ### Frontend (build time — rebuild required on change)
 

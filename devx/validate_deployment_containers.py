@@ -3,7 +3,8 @@
 
 Validates that deployment container specifications (Dockerfiles and docker-compose
 manifests) strictly enforce non-root execution, unprivileged port bindings, and
-least-privilege security options (no-new-privileges).
+least-privilege security options (no-new-privileges, cap_drop: [ALL],
+read_only: true, and explicit writable mounts such as tmpfs).
 
 Privacy and Safety:
   Never prints or embeds private keys, secrets, passwords, witness values, or real media paths.
@@ -113,8 +114,129 @@ def validate_dockerfile(path: Path) -> list[str]:
     return errors
 
 
+def parse_compose_services(content: str) -> dict[str, list[str]]:
+    """Extracts per-service raw line blocks from a docker-compose YAML file."""
+    services: dict[str, list[str]] = {}
+    lines = content.splitlines()
+    in_services = False
+    service_indent: int | None = None
+    current_service: str | None = None
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            if current_service is not None:
+                services[current_service].append(line)
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        if not in_services:
+            if indent == 0 and re.match(r"^services\s*:\s*(#.*)?$", stripped):
+                in_services = True
+            continue
+
+        if indent == 0:
+            break
+
+        if service_indent is None:
+            service_indent = indent
+
+        if indent == service_indent:
+            match = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(#.*)?$", stripped)
+            if match:
+                current_service = match.group(1)
+                services[current_service] = []
+                continue
+
+        if current_service is not None:
+            services[current_service].append(line)
+
+    return services
+
+
+def _extract_yaml_list_items(service_lines: list[str], key: str) -> list[str]:
+    """Extracts inline or block list items for a service-level YAML key."""
+    items: list[str] = []
+    key_re = re.compile(rf"^(?P<indent>\s*){re.escape(key)}\s*:\s*(?P<rest>.*)$")
+    idx = 0
+    while idx < len(service_lines):
+        line = service_lines[idx]
+        match = key_re.match(line)
+        if not match:
+            idx += 1
+            continue
+
+        key_indent = len(match.group("indent"))
+        rest = match.group("rest").split("#", 1)[0].strip()
+        if rest:
+            if rest.startswith("[") and rest.endswith("]"):
+                inner = rest[1:-1].strip()
+                if inner:
+                    for part in inner.split(","):
+                        cleaned = part.strip().strip("\"'")
+                        if cleaned:
+                            items.append(cleaned)
+            else:
+                cleaned = rest.strip("\"'")
+                if cleaned:
+                    items.append(cleaned)
+            idx += 1
+            continue
+
+        idx += 1
+        while idx < len(service_lines):
+            subline = service_lines[idx]
+            sub_stripped = subline.strip()
+            if not sub_stripped or sub_stripped.startswith("#"):
+                idx += 1
+                continue
+            sub_indent = len(subline) - len(subline.lstrip(" "))
+            if sub_indent <= key_indent:
+                break
+            if sub_stripped.startswith("-"):
+                item_val = sub_stripped[1:].split("#", 1)[0].strip().strip("\"'")
+                if item_val:
+                    items.append(item_val)
+            idx += 1
+
+    return items
+
+
+def _service_has_cap_drop_all(service_lines: list[str]) -> bool:
+    """Returns True if the service declares cap_drop containing ALL."""
+    caps = _extract_yaml_list_items(service_lines, "cap_drop")
+    return any(cap.upper() == "ALL" for cap in caps)
+
+
+def _service_has_read_only_true(service_lines: list[str]) -> bool:
+    """Returns True if the service declares read_only: true."""
+    for line in service_lines:
+        if re.match(r"^\s*read_only\s*:\s*true\s*(#.*)?$", line, re.IGNORECASE):
+            return True
+    return False
+
+
+def _service_has_explicit_writable_mount(service_lines: list[str]) -> bool:
+    """Returns True if the service declares a tmpfs mount or a writable volume mount."""
+    tmpfs_mounts = _extract_yaml_list_items(service_lines, "tmpfs")
+    if tmpfs_mounts:
+        return True
+
+    volume_mounts = _extract_yaml_list_items(service_lines, "volumes")
+    for mount in volume_mounts:
+        parts = mount.split(":")
+        # Short syntax host:container[:mode] — writable unless mode includes 'ro'
+        if len(parts) >= 3:
+            modes = {m.strip().lower() for m in parts[-1].split(",")}
+            if "ro" in modes:
+                continue
+        return True
+
+    return False
+
+
 def validate_compose_file(path: Path) -> list[str]:
-    """Validates docker-compose files for no-new-privileges and unprivileged ports."""
+    """Validates docker-compose files for least-privilege container hardening."""
     errors: list[str] = []
     content = read_text_safe(path)
 
@@ -136,6 +258,21 @@ def validate_compose_file(path: Path) -> list[str]:
     # Reject explicit user: root or user: "0"
     if re.search(r"^\s*user:\s*[\"']?(0|root)(:.*)?[\"']?\s*$", content, re.MULTILINE):
         errors.append(f"{path.name}: compose must not override user to root / 0")
+
+    services = parse_compose_services(content)
+    if not services:
+        errors.append(f"{path.name}: no services defined in compose file")
+        return errors
+
+    for service_name, service_lines in services.items():
+        if not _service_has_cap_drop_all(service_lines):
+            errors.append(f"{path.name}: service '{service_name}' missing 'cap_drop: [ALL]'")
+        if not _service_has_read_only_true(service_lines):
+            errors.append(f"{path.name}: service '{service_name}' missing 'read_only: true'")
+        if not _service_has_explicit_writable_mount(service_lines):
+            errors.append(
+                f"{path.name}: service '{service_name}' missing explicit writable mount (tmpfs or writable volume)"
+            )
 
     return errors
 

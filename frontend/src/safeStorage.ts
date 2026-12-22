@@ -121,26 +121,88 @@ export class VaultStorageError extends Error {
   }
 }
 
+export type SafeStorageLike = {
+  setItem(key: string, value: string): void
+  getItem(key: string): string | null
+  removeItem(key: string): void
+}
+
 export type PersistedUiPreferences = {
   currentView?: 'landing' | 'studio' | 'verify'
   selectedTier?: 'silent' | 'source' | 'seal'
+  vaultRecoveryRehearsed?: boolean
 }
 
-const STORAGE_KEY = 'harpocrates:ui-preferences'
+export const STORAGE_KEY = 'harpocrates:ui-preferences'
+export const VAULT_STORAGE_KEY = 'harpocrates:credential-vault'
 const VIEWS = new Set(['landing', 'studio', 'verify'])
 const TIERS = new Set(['silent', 'source', 'seal'])
+
+export interface CrossTabStorageChangeEvent {
+  key: string | null
+  oldValue: string | null
+  newValue: string | null
+  storageArea: Storage | null
+}
+
+export type CrossTabStorageListener = (change: CrossTabStorageChangeEvent) => void
+
+/**
+ * Register a cross-tab storage change listener.
+ * In web browsers, window fires a 'storage' event when another tab or window
+ * modifies localStorage.
+ *
+ * Handles both key-specific events and storage-wide clear events (where event.key is null).
+ * Returns an unregister cleanup function.
+ */
+export function addCrossTabStorageListener(
+  targetKey: string,
+  listener: CrossTabStorageListener,
+): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {}
+  }
+
+  const handler = (event: StorageEvent) => {
+    // If event.storageArea is present, ensure it targets localStorage
+    if (event.storageArea && event.storageArea !== window.localStorage) {
+      return
+    }
+
+    // Match exact key or storage-wide clear event (where key is null)
+    if (event.key === targetKey || event.key === null) {
+      listener({
+        key: event.key,
+        oldValue: event.oldValue,
+        newValue: event.newValue,
+        storageArea: event.storageArea,
+      })
+    }
+  }
+
+  window.addEventListener('storage', handler)
+  return () => {
+    window.removeEventListener('storage', handler)
+  }
+}
 
 /**
  * The only application data permitted in browser storage is:
  * - currentView: the active public navigation view
  * - selectedTier: the active public identity-tier selection
+ * - vaultRecoveryRehearsed: whether the one-time vault recovery rehearsal has completed
+ *
+ * Vault backup export destinations and encrypted backup payloads are never persisted
+ * in `safeStorage`; destinations must be explicitly selected by the user per export.
  *
  * Everything else is excluded by construction. In particular, seeds, proof
  * witnesses, generated proofs, and raw private inputs must remain in memory.
  * 
  * Note: Credential seeds may be stored locally ONLY in the encrypted VaultEnvelope
- * managed by `CredentialVault`, which provides explicit lock/unlock semantics and
- * publishes its supported format parameters via `VAULT_FORMAT_COMPATIBILITY`.
+ * managed by `CredentialVault`, which provides explicit lock/unlock semantics,
+ * publishes its supported format parameters via `VAULT_FORMAT_COMPATIBILITY`, and
+ * performs staged format migration (preserving the previous encrypted envelope in
+ * `harpocrates:credential-vault:backup` until the replacement envelope verifies).
  */
 function sanitizePreferences(value: unknown): PersistedUiPreferences {
   if (!value || typeof value !== 'object') return {}
@@ -154,6 +216,9 @@ function sanitizePreferences(value: unknown): PersistedUiPreferences {
   if (typeof candidate.selectedTier === 'string' && TIERS.has(candidate.selectedTier)) {
     safe.selectedTier = candidate.selectedTier as PersistedUiPreferences['selectedTier']
   }
+  if (typeof candidate.vaultRecoveryRehearsed === 'boolean') {
+    safe.vaultRecoveryRehearsed = candidate.vaultRecoveryRehearsed
+  }
 
   return safe
 }
@@ -162,11 +227,44 @@ function browserStorage(name: StorageName): Storage {
   return window[name]
 }
 
-function createSafeStorage(name: StorageName) {
+/**
+ * In-memory storage container conforming to the standard Web Storage interface.
+ * Used for isolated testing and synthetic vault recovery rehearsals without touching
+ * the browser's live persistence or active private credentials.
+ */
+export function createIsolatedStateContainer(): Storage {
+  const store = new Map<string, string>()
+
+  return {
+    get length(): number {
+      return store.size
+    },
+    clear(): void {
+      store.clear()
+    },
+    getItem(key: string): string | null {
+      return store.has(key) ? store.get(key)! : null
+    },
+    key(index: number): string | null {
+      return Array.from(store.keys())[index] ?? null
+    },
+    removeItem(key: string): void {
+      store.delete(key)
+    },
+    setItem(key: string, value: string): void {
+      store.set(key, String(value))
+    },
+  }
+}
+
+export type StorageTarget = StorageName | Storage
+
+export function createSafeStorage(target: StorageTarget) {
+  const getStorage = (): Storage => (typeof target === 'string' ? browserStorage(target) : target)
   return {
     setItem(key: string, value: string) {
       try {
-        browserStorage(name).setItem(key, value)
+        getStorage().setItem(key, value)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED')
         throw new VaultStorageError(code, 'setItem', { cause: err })
@@ -175,7 +273,7 @@ function createSafeStorage(name: StorageName) {
 
     getItem(key: string): string | null {
       try {
-        return browserStorage(name).getItem(key)
+        return getStorage().getItem(key)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_READ_FAILED')
         throw new VaultStorageError(code, 'getItem', { cause: err })
@@ -184,7 +282,7 @@ function createSafeStorage(name: StorageName) {
 
     removeItem(key: string) {
       try {
-        browserStorage(name).removeItem(key)
+        getStorage().removeItem(key)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_REMOVE_FAILED')
         throw new VaultStorageError(code, 'removeItem', { cause: err })
@@ -194,7 +292,7 @@ function createSafeStorage(name: StorageName) {
     setUiPreferences(value: PersistedUiPreferences) {
       const safe = sanitizePreferences(value)
       try {
-        browserStorage(name).setItem(STORAGE_KEY, JSON.stringify(safe))
+        getStorage().setItem(STORAGE_KEY, JSON.stringify(safe))
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_WRITE_FAILED')
         throw new VaultStorageError(code, 'setUiPreferences', { cause: err })
@@ -204,7 +302,7 @@ function createSafeStorage(name: StorageName) {
     getUiPreferences(): PersistedUiPreferences {
       let stored: string | null
       try {
-        stored = browserStorage(name).getItem(STORAGE_KEY)
+        stored = getStorage().getItem(STORAGE_KEY)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_READ_FAILED')
         throw new VaultStorageError(code, 'getUiPreferences', { cause: err })
@@ -220,13 +318,24 @@ function createSafeStorage(name: StorageName) {
 
     clearUiPreferences() {
       try {
-        browserStorage(name).removeItem(STORAGE_KEY)
+        getStorage().removeItem(STORAGE_KEY)
       } catch (err) {
         const code = classifyErrorCode(err, 'VAULT_STORAGE_REMOVE_FAILED')
         throw new VaultStorageError(code, 'clearUiPreferences', { cause: err })
       }
     },
+
+    onKeyChange(key: string, listener: CrossTabStorageListener): () => void {
+      // Cross-tab storage events only exist for the live localStorage; isolated and
+      // sessionStorage targets never participate.
+      if (target !== 'localStorage') return () => {}
+      return addCrossTabStorageListener(key, listener)
+    },
   }
+}
+
+export function createIsolatedSafeStorage(container: Storage = createIsolatedStateContainer()) {
+  return createSafeStorage(container)
 }
 
 export const safeLocalStorage = createSafeStorage('localStorage')

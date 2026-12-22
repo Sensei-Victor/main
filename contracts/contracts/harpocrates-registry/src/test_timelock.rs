@@ -287,14 +287,16 @@ fn test_emergency_execute_disallowed_for_wasm_upgrade() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         client.emergency_execute_timelock(&admin, &proposal_id);
     }));
-    assert!(result.is_err(), "emergency_execute_timelock must reject UpgradeWasm");
+    assert!(
+        result.is_err(),
+        "emergency_execute_timelock must reject UpgradeWasm"
+    );
 
     // The proposal must remain unexecuted and uncancelled
     let proposal = client.get_timelock_proposal(&proposal_id).unwrap();
     assert!(!proposal.executed);
     assert!(!proposal.cancelled);
 }
-
 
 // ---------------------------------------------------------------------------
 // Timelock delay configuration tests
@@ -309,7 +311,7 @@ fn test_set_timelock_min_delay() {
     let default_delay = client.get_timelock_min_delay_secs();
     assert_eq!(default_delay, DEFAULT_TIMELOCK_MIN_DELAY_SECS);
 
-    let new_delay = 3600u64; // 1 hour
+    let new_delay = DEFAULT_TIMELOCK_MIN_DELAY_SECS + 3600; // increase is immediate
     client.set_timelock_min_delay_secs(&admin, &new_delay);
 
     let updated_delay = client.get_timelock_min_delay_secs();
@@ -326,6 +328,96 @@ fn test_cannot_set_zero_timelock_delay() {
         client.set_timelock_min_delay_secs(&admin, &0u64);
     }));
     assert!(result.is_err(), "zero delay should be rejected");
+}
+
+#[test]
+fn test_cannot_directly_decrease_timelock_delay() {
+    let (env, admin) = setup_env();
+    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    client.init(&admin);
+
+    let result =
+        client.try_set_timelock_min_delay_secs(&admin, &(DEFAULT_TIMELOCK_MIN_DELAY_SECS - 1));
+    assert_eq!(
+        result,
+        Err(Ok(RegistryError::TimelockDecreaseRequiresProposal.into()))
+    );
+    assert_eq!(
+        client.get_timelock_min_delay_secs(),
+        DEFAULT_TIMELOCK_MIN_DELAY_SECS
+    );
+
+    // Setting the current value again is not a decrease.
+    client.set_timelock_min_delay_secs(&admin, &DEFAULT_TIMELOCK_MIN_DELAY_SECS);
+}
+
+#[test]
+fn test_timelocked_proposal_to_lower_timelock_delay() {
+    let (env, admin) = setup_env();
+    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    client.init(&admin);
+
+    let new_delay = DEFAULT_TIMELOCK_MIN_DELAY_SECS - 3600;
+    let proposal_id = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::SetTimelockMinDelay as u32),
+        &admin,
+        &ttl_payload(&env, new_delay),
+    );
+
+    // Not executable before the current (old) delay has elapsed.
+    let executor = Address::generate(&env);
+    advance_time(&env, DEFAULT_TIMELOCK_MIN_DELAY_SECS - 1);
+    assert!(client
+        .try_execute_timelocked_proposal(&executor, &proposal_id)
+        .is_err());
+    assert_eq!(
+        client.get_timelock_min_delay_secs(),
+        DEFAULT_TIMELOCK_MIN_DELAY_SECS
+    );
+
+    advance_time(&env, 2);
+    client.execute_timelocked_proposal(&executor, &proposal_id);
+    assert_eq!(client.get_timelock_min_delay_secs(), new_delay);
+}
+
+#[test]
+fn test_timelock_delay_proposal_has_no_emergency_path() {
+    let (env, admin) = setup_env();
+    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    client.init(&admin);
+
+    let proposal_id = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::SetTimelockMinDelay as u32),
+        &admin,
+        &ttl_payload(&env, 60),
+    );
+    assert_eq!(
+        client.try_emergency_execute_timelock(&admin, &proposal_id),
+        Err(Ok(RegistryError::InvalidProposalAction.into()))
+    );
+    assert_eq!(
+        client.get_timelock_min_delay_secs(),
+        DEFAULT_TIMELOCK_MIN_DELAY_SECS
+    );
+}
+
+#[test]
+fn test_timelock_delay_proposal_rejects_out_of_range_payload() {
+    let (env, admin) = setup_env();
+    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    client.init(&admin);
+
+    for delay in [0u64, MAX_TIMELOCK_MIN_DELAY_SECS + 1] {
+        let result = client.try_propose_timelocked_action(
+            &admin,
+            &(ProposalAction::SetTimelockMinDelay as u32),
+            &admin,
+            &ttl_payload(&env, delay),
+        );
+        assert_eq!(result, Err(Ok(RegistryError::InvalidTimelockDelay.into())));
+    }
 }
 
 #[test]
@@ -491,12 +583,7 @@ fn test_reject_action_5_and_accept_action_6() {
     let target = Address::generate(&env);
     // Action 5 is unassigned
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.propose_timelocked_action(
-            &admin,
-            &5u32,
-            &target,
-            &zero_payload(&env),
-        );
+        client.propose_timelocked_action(&admin, &5u32, &target, &zero_payload(&env));
     }));
     assert!(result.is_err(), "unassigned action 5 should be rejected");
 
@@ -509,7 +596,6 @@ fn test_reject_action_5_and_accept_action_6() {
     );
     assert_eq!(proposal_id, 1);
 }
-
 
 // ---------------------------------------------------------------------------
 // Pagination tests for list_timelock_proposals
@@ -583,21 +669,36 @@ fn test_list_timelock_proposals_multipage_and_ordered_disjoint() {
     // Page 1: limit 2
     let page1 = client.list_timelock_proposals(&0, &2);
     assert_eq!(page1.proposals.len(), 2);
-    assert_eq!(page1.proposals.get(0).unwrap().target, targets.get(0).unwrap());
-    assert_eq!(page1.proposals.get(1).unwrap().target, targets.get(1).unwrap());
+    assert_eq!(
+        page1.proposals.get(0).unwrap().target,
+        targets.get(0).unwrap()
+    );
+    assert_eq!(
+        page1.proposals.get(1).unwrap().target,
+        targets.get(1).unwrap()
+    );
     assert_eq!(page1.next_cursor, Some(3));
 
     // Page 2: limit 2 from cursor 3
     let page2 = client.list_timelock_proposals(&page1.next_cursor.unwrap(), &2);
     assert_eq!(page2.proposals.len(), 2);
-    assert_eq!(page2.proposals.get(0).unwrap().target, targets.get(2).unwrap());
-    assert_eq!(page2.proposals.get(1).unwrap().target, targets.get(3).unwrap());
+    assert_eq!(
+        page2.proposals.get(0).unwrap().target,
+        targets.get(2).unwrap()
+    );
+    assert_eq!(
+        page2.proposals.get(1).unwrap().target,
+        targets.get(3).unwrap()
+    );
     assert_eq!(page2.next_cursor, Some(5));
 
     // Page 3: limit 2 from cursor 5 (last item)
     let page3 = client.list_timelock_proposals(&page2.next_cursor.unwrap(), &2);
     assert_eq!(page3.proposals.len(), 1);
-    assert_eq!(page3.proposals.get(0).unwrap().target, targets.get(4).unwrap());
+    assert_eq!(
+        page3.proposals.get(0).unwrap().target,
+        targets.get(4).unwrap()
+    );
     assert_eq!(page3.next_cursor, None);
 
     // Past end cursor returns empty page
@@ -609,7 +710,8 @@ fn test_list_timelock_proposals_multipage_and_ordered_disjoint() {
 #[test]
 fn test_list_timelock_proposals_skip_missing_and_limit_cap() {
     let (env, admin) = setup_env();
-    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
     client.init(&admin);
 
     let t1 = Address::generate(&env);
@@ -628,7 +730,9 @@ fn test_list_timelock_proposals_skip_missing_and_limit_cap() {
     );
 
     // Simulate missing/deleted proposal 1 in storage
-    env.storage().persistent().remove(&DataKey::Proposal(1));
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().remove(&DataKey::Proposal(1));
+    });
 
     // Listing should skip proposal 1 and return proposal 2
     let page = client.list_timelock_proposals(&0, &10);
@@ -647,29 +751,32 @@ fn test_list_timelock_proposals_skip_missing_and_limit_cap() {
 #[test]
 fn test_list_timelock_proposals_budget_full_page() {
     let (env, admin) = setup_env();
-    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
     client.init(&admin);
 
     // Populate full page of proposals (25 items)
     // Clear pending limit restriction or create proposals directly in storage
-    for i in 1..=MAX_TIMELOCK_PROPOSALS_PAGE {
-        let proposal = TimelockProposal {
-            action: ProposalAction::SetVerifier as u32,
-            proposer: admin.clone(),
-            target: Address::generate(&env),
-            payload: zero_payload(&env),
-            created_at: 1000,
-            min_execution_at: 1000 + DEFAULT_TIMELOCK_MIN_DELAY_SECS,
-            executed: false,
-            cancelled: false,
-        };
+    env.as_contract(&contract_id, || {
+        for i in 1..=MAX_TIMELOCK_PROPOSALS_PAGE {
+            let proposal = TimelockProposal {
+                action: ProposalAction::SetVerifier as u32,
+                proposer: admin.clone(),
+                target: Address::generate(&env),
+                payload: zero_payload(&env),
+                created_at: 1000,
+                min_execution_at: 1000 + DEFAULT_TIMELOCK_MIN_DELAY_SECS,
+                executed: false,
+                cancelled: false,
+            };
+            env.storage()
+                .persistent()
+                .set(&DataKey::Proposal(i), &proposal);
+        }
         env.storage()
             .persistent()
-            .set(&DataKey::Proposal(i), &proposal);
-    }
-    env.storage()
-        .persistent()
-        .set(&DataKey::ProposalSeq, &MAX_TIMELOCK_PROPOSALS_PAGE);
+            .set(&DataKey::ProposalSeq, &MAX_TIMELOCK_PROPOSALS_PAGE);
+    });
 
     // Reset budget and measure
     env.cost_estimate().budget().reset_unlimited();
@@ -684,7 +791,12 @@ fn test_list_timelock_proposals_budget_full_page() {
     let mem = budget.memory_bytes_cost();
 
     // Standard budget check: Soroban standard tx limits are 100M CPU, 40MB mem
-    assert!(cpu < 10_000_000, "CPU cost should be well within bounds: {cpu}");
-    assert!(mem < 2_000_000, "Memory cost should be well within bounds: {mem}");
+    assert!(
+        cpu < 10_000_000,
+        "CPU cost should be well within bounds: {cpu}"
+    );
+    assert!(
+        mem < 2_000_000,
+        "Memory cost should be well within bounds: {mem}"
+    );
 }
-

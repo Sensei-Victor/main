@@ -100,14 +100,14 @@ export class FlowCancelledError extends Error {
 
 /**
  * True when `error` represents an aborted/cancelled in-flight operation.
- * Accepts both the fetch AbortError and the stable FlowCancelledError.
+ * Accepts only `FlowCancelledError` and `AbortError` instances — never
+ * arbitrary errors whose message happens to contain "aborted" or "cancelled".
  */
 export function isCancellationError(error: unknown): boolean {
   if (error instanceof FlowCancelledError) return true
   return (
-    error instanceof DOMException && error.name === 'AbortError' ||
-    (error instanceof Error &&
-      (error.name === 'AbortError' || error.name === 'FlowCancelledError' || /aborted|cancelled/i.test(error.message)))
+    (error instanceof DOMException || error instanceof Error) &&
+    error.name === 'AbortError'
   )
 }
 

@@ -17,12 +17,24 @@ export type ProvenanceStaleness =
 
 /**
  * Open disputes against the proof, as reported by the registry's
- * `get_open_dispute_count`. `openCount` is `null` when the count is unknown
- * (not looked up yet, or the read failed); the UI then shows nothing.
+ * `get_open_dispute_count`.
+ *
+ * `status` keeps the three cases apart: `loading` while the read is
+ * still running or nothing was looked up, `known` with the count
+ * (including zero), and `unavailable` when the read failed or gave no
+ * usable answer. `openCount` is the count when known, else `null`, so
+ * an unavailable read is never recorded as zero open disputes.
  */
 export type ProvenanceDisputes = {
+  status: 'loading' | 'known' | 'unavailable'
   openCount: number | null
 }
+
+/** Discriminated dispute-count state, as returned by the lookup hook. */
+export type OpenDisputeCountInput =
+  | { status: 'loading' }
+  | { status: 'known'; count: number }
+  | { status: 'unavailable' }
 
 export type ProvenanceRecord = {
   circuit: {
@@ -51,7 +63,7 @@ export type ProvenanceRecord = {
   }
   links: {
     transaction: string | null
-    contract: string
+    contract: string | null
   }
   mismatches: ProvenanceMismatch[]
   staleness: ProvenanceStaleness
@@ -67,8 +79,13 @@ type BuildProvenanceInput = {
   rpcUrl: string
   transactionHash: string | null
   method: string
-  /** Result of `get_open_dispute_count`; `null`/omitted when unknown. */
-  openDisputeCount?: number | null
+  /**
+   * Result of `get_open_dispute_count` as a discriminated state. A plain
+   * number is still accepted as a known count, and `null`/omitted means
+   * the lookup has not settled yet.
+   */
+  openDisputeCount?: OpenDisputeCountInput | number | null
+  circuitVersion?: number | string | null
   fetchedAt?: Date
 }
 
@@ -115,14 +132,14 @@ export function buildProvenanceRecord(input: BuildProvenanceInput): ProvenanceRe
       sourceHash: input.manifest.sourceHash,
     },
     links: {
-      transaction: input.transactionHash
+      transaction: network && input.transactionHash
         ? transactionExplorerUrl(network, input.transactionHash)
         : null,
-      contract: contractExplorerUrl(network, input.manifest.contractId),
+      contract: network ? contractExplorerUrl(network, input.manifest.contractId) : null,
     },
     mismatches,
     staleness,
-    disputes: { openCount: normalizeDisputeCount(input.openDisputeCount) },
+    disputes: normalizeDisputes(input.openDisputeCount),
     fetchedAt: fetchedAt.toISOString(),
   }
 }
@@ -184,18 +201,42 @@ function computeStaleness(
   return { stale: false }
 }
 
-function normalizeDisputeCount(value: number | null | undefined): number | null {
-  if (typeof value !== 'number') return null
+function normalizeDisputeCount(value: number): number | null {
   return Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
+function normalizeDisputes(
+  value: OpenDisputeCountInput | number | null | undefined,
+): ProvenanceDisputes {
+  if (value === null || value === undefined) {
+    return { status: 'loading', openCount: null }
+  }
+  if (typeof value === 'number') {
+    const count = normalizeDisputeCount(value)
+    return count === null
+      ? { status: 'unavailable', openCount: null }
+      : { status: 'known', openCount: count }
+  }
+  if (value.status === 'known') {
+    const count = normalizeDisputeCount(value.count)
+    return count === null
+      ? { status: 'unavailable', openCount: null }
+      : { status: 'known', openCount: count }
+  }
+  return { status: value.status, openCount: null }
+}
+
 /**
- * Text for the "Under dispute" notice, or `null` when no notice should be
- * shown (no open disputes, or the count is unknown).
+ * Text for the dispute notice, or `null` when no notice should be shown
+ * (still loading, or a known count of zero open disputes). An unavailable
+ * read gets its own text so it is never read as "no open disputes".
  */
 export function disputeNotice(provenance: Pick<ProvenanceRecord, 'disputes'>): string | null {
-  const count = provenance.disputes.openCount
-  if (count === null || count <= 0) return null
+  const { status, openCount: count } = provenance.disputes
+  if (status === 'unavailable') {
+    return 'Dispute status unavailable. The open dispute count could not be read, so this proof may still have open disputes.'
+  }
+  if (status !== 'known' || count === null || count <= 0) return null
   const noun = count === 1 ? 'dispute' : 'disputes'
   return `This proof has ${count} open ${noun} recorded on chain. A dispute does not by itself invalidate the proof.`
 }

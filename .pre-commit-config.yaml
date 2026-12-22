@@ -49,3 +49,19 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-commit]
+
+      - id: contributor-commands
+        name: documented contributor commands
+        entry: python devx/check_contributor_commands.py
+        language: system
+        pass_filenames: false
+        always_run: false
+        files: ^(CONTRIBUTING\.md|DEPLOY\.md|docs/|devx/|contracts/README\.md|\.github/PULL_REQUEST_TEMPLATE\.md)
+
+      - id: duplicate-definitions
+        name: duplicate top-level definitions
+        entry: python devx/check_duplicate_definitions.py
+        language: system
+        pass_filenames: false
+        always_run: false
+        files: ^(backend/|devx/|frontend/|cli/|zk/).*\.(py|ts|tsx|mts|cts)$|^devx/duplicate_definition_baseline\.json$

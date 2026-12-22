@@ -209,6 +209,38 @@ bbup
 
 Circuit artifact building, proof generation, and verification key management are driven by `zk/tools/build_circuits.py`. Toolchain versions, the hermetic environment, artifact normalization rules, and resource limits are pinned in [`zk/toolchain.lock.json`](../toolchain.lock.json).
 
+The cross-circuit public-input compatibility report checks the actual `main`
+public-input order and `Field` types for Silent Witness, redacted ancestry, and
+selective disclosure, then reports encodings for identically named public
+fields. Run it from the repository root:
+
+```bash
+python zk/tools/public_input_compatibility.py
+```
+
+The command prints JSON and exits nonzero if a circuit's public-input order has
+drifted, a shared field lacks an encoding declaration, or an encoding difference
+does not exactly match its reviewed entry in `zk/tools/public_input_compatibility.py`.
+The current reviewed differences are the credential-root derivation, nullifier
+derivations, and public circuit-version values. Video-hash halves and the domain
+tag use the same encodings where they are shared. A new or changed difference
+must be reviewed and recorded explicitly; the report does not normalize values
+or imply that fields with the same name are interchangeable.
+
+For a compatibility gate against a reviewed Git base, pass its commit:
+
+```bash
+python zk/tools/public_input_compatibility.py --base-ref <base-commit>
+```
+
+The gate compares each tracked Noir public signature and circuit version, plus
+the Silent Witness statement descriptor, input-schema frames, and conformance
+vector schemas. A breaking public-input change must increase that circuit's
+version. Silent Witness additionally requires a new versioned frame and vector
+schema while preserving previously reviewed schemas. The `input_schema_version`
+versions the browser input envelope; it is not a substitute for the circuit
+version. CI supplies the pull request base commit automatically.
+
 ```bash
 # Unified driver commands:
 python zk/tools/build_circuits.py build               # double build + compare, write manifest
@@ -260,6 +292,49 @@ pinned by [`zk/vectors/verifier_conformance_v1.json`](../vectors/verifier_confor
 See [docs/zk-conformance-vectors.md](../../docs/zk-conformance-vectors.md) and
 [docs/zk-fuzzing.md](../../docs/zk-fuzzing.md).
 
+## Protocol domain separation
+
+[`fixtures/protocol_domain_separation_vectors.json`](fixtures/protocol_domain_separation_vectors.json)
+publishes independently derived Pedersen vectors for the configured protocol,
+domain-version, and network fields, plus rejected one-field replay mutations
+and scope-specific nullifiers. The baseline has one configured deployment
+tuple; the frontend's `testnet` / `mainnet` descriptor strings are not separate
+Noir field configurations. Verifier scope and epoch are intentionally bound in
+the scoped-nullifier derivation, not in the deployment-level `domain_tag`.
+`DOMAIN_VERSION_FIELD` and the proof-envelope `circuit_version` are independent
+axes; the latter is constrained by `CURRENT_CIRCUIT_VERSION`.
+
+The vector tags were calculated using the pinned `@aztec/bb.js` 0.87.0
+Pedersen implementation, separately from `expected_domain_tag()` in Noir. The
+Silent Witness tests pin the canonical vector, reject alternate protocol,
+domain-version, and network tags, and prove that a nullifier from one verifier
+scope cannot be reused in another.
+
+## Scoped statement descriptor
+
+[`fixtures/scoped_nullifier_statement_descriptor_v1.json`](fixtures/scoped_nullifier_statement_descriptor_v1.json)
+is the machine-readable scoped-v2 statement descriptor. It lists ordered public
+and private inputs for `silent_witness.main`, the private inputs and public
+outputs for `silent_witness_helper.main`, the public-input order, and the
+canonical encodings. Its `descriptor_sha256` is SHA-256 over canonical JSON
+(sorted keys, compact separators) with that digest field omitted. The descriptor
+also binds to the normalized digests of the reviewed Silent Witness and helper
+ACIR artifacts in [`browser.artifacts.manifest.json`](../browser.artifacts.manifest.json)
+and to LF-normalized hashes of the defining Noir sources.
+
+From the repository root, check the committed descriptor or regenerate it after
+a reviewed statement or artifact change:
+
+```bash
+python zk/tools/scoped_nullifier_descriptor.py check
+python zk/tools/scoped_nullifier_descriptor.py write
+python zk/tools/artifact_manifest.py verify-provenance
+```
+
+The descriptor and its generator are included in the circuit provenance source
+set, so an input, encoding, descriptor, or reviewed artifact change requires an
+explicitly reviewed update rather than silent normalization.
+
 ## Build
 
 For the full local build with the checked-in prover file:
@@ -282,11 +357,21 @@ From PowerShell on Windows:
 .\zk\noir\scripts\build-silent-witness-wsl.ps1
 ```
 
-Generate proof artifacts for a specific video hash:
+Generate proof artifacts for a specific video hash (passing secrets as JSON on standard input so they do not appear in process listings):
+
+```powershell
+'{"credential_secret":"YOUR_FIELD_DECIMAL","nullifier_secret":"YOUR_FIELD_DECIMAL"}' | `
+  python zk/tools/build_circuits.py generate silent_witness `
+    --video-hash YOUR_32_BYTE_HEX `
+    --secrets-stdin
+```
+
+For local debugging only, CLI secret arguments (`--credential-secret`, `--nullifier-secret`, or positional secrets) remain available behind `--allow-cli-secrets` and emit a warning on `stderr`:
 
 ```powershell
 python zk/tools/build_circuits.py generate silent_witness `
   --video-hash YOUR_32_BYTE_HEX `
+  --allow-cli-secrets `
   --credential-secret YOUR_FIELD_DECIMAL `
   --nullifier-secret YOUR_FIELD_DECIMAL
 ```
@@ -295,8 +380,27 @@ or via the PowerShell wrapper:
 .\zk\noir\scripts\generate-silent-witness-wsl.ps1 `
   -VideoHash YOUR_32_BYTE_HEX `
   -CredentialSecret YOUR_FIELD_DECIMAL `
-  -NullifierSecret YOUR_FIELD_DECIMAL
+  -NullifierSecret YOUR_FIELD_DECIMAL `
+  -VerifierScope 0 `
+  -Epoch 0
 ```
+The WSL wrapper forwards `-VerifierScope` and `-Epoch` explicitly (`--verifier-scope`, `--epoch`) to `build_circuits.py generate`, and resolves `nargo` and `bb` from `NARGO_BIN`/`BB_BIN`, `$HOME/.nargo/bin`, `$HOME/.bb`, or `PATH` (enforcing the versions pinned in `zk/toolchain.lock.json`).
+
+
+
+## Private proof-generation workspaces
+
+The `generate` command runs every request in a fresh, private temporary
+workspace. Circuit sources are copied into that workspace, so helper and
+prover `Prover.toml` inputs, Nargo witnesses, and Barretenberg intermediates
+never modify the checked-out circuit directories or collide with concurrent
+requests. The temporary workspace is removed after success or failure.
+
+Only the public proof and public-input artifacts are copied to the requested
+output directory (or the command's default generated-artifact directory).
+Treat output directories as durable public artifacts; do not place secrets or
+private witness material there. The private temporary workspace is not
+configurable and is always cleaned up by the generator.
 
 ## Browser Prover
 

@@ -11,10 +11,15 @@ on:
       - 'contracts/**'
       - 'zk/**'
       - 'changelog.d/**'
+      - 'CONTRIBUTING.md'
+      - 'DEPLOY.md'
+      - 'docs/**'
       - '.github/labels.yml'
       - '.github/labeler.yml'
       - '.github/dependabot.yml'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/workflows/release-gate.yml'
+      - '.pre-commit-config.yaml'
   push:
     branches: [main]
     paths:
@@ -25,9 +30,14 @@ on:
       - 'backend/**'
       - 'contracts/**'
       - 'zk/**'
+      - 'CONTRIBUTING.md'
+      - 'DEPLOY.md'
+      - 'docs/**'
       - '.github/labels.yml'
       - '.github/labeler.yml'
       - '.github/dependabot.yml'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.pre-commit-config.yaml'
 
 permissions:
   contents: read
@@ -48,10 +58,18 @@ jobs:
           python-version: '3.12'
       - name: Verify dependency pins and lockfiles
         run: python3 devx/check_dependency_pins.py
+      - name: Check source-path case collisions
+        run: python3 devx/check_case_collisions.py
+      - name: Check documented contributor commands
+        run: python3 devx/check_contributor_commands.py
+      - name: Check duplicate top-level function definitions
+        run: python3 devx/check_duplicate_definitions.py
       - name: Install backend dependencies
-        run: python3 -m pip install --requirement backend/requirements.txt
+        run: python3 -m pip install --requirement backend/requirements.txt --requirement backend/requirements-dev.txt
       - name: Verify manifest and digests
         run: python3 devx/release_guard.py
+      - name: Verify cross-layer protocol compatibility
+        run: python3 devx/protocol_compatibility.py --check
       - name: Publish cross-layer compatibility report
         run: |
           python3 devx/compatibility_report.py --write --stable --check

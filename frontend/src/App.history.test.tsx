@@ -1,8 +1,17 @@
 import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { StrKey } from "@stellar/stellar-sdk";
 import App from "./App";
-import { createVerificationShareLink } from "./verificationShareLink";
+import {
+  SHARE_LINK_PROTOCOL,
+  SHARE_LINK_VERSION,
+  createVerificationShareLink,
+  encodeVerificationSharePayload,
+} from "./verificationShareLink";
+
+const TEST_CONTRACT_ID = StrKey.encodeContract(new Uint8Array(32).fill(1));
+const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
 
 const { cancelProving, loadSharedVerification } = vi.hoisted(() => ({
   cancelProving: vi.fn(),
@@ -34,13 +43,16 @@ vi.mock("./hooks/useEvidence", () => ({
     proof: null,
     registration: null,
     cancelProving,
+    interruptedSession: { category: "none", fileName: null, interruptedAt: null },
+    resumeEvidence: vi.fn(),
+    discardEvidence: vi.fn(),
   }),
 }));
 vi.mock("./hooks/useVerification", () => ({
   useVerification: () => ({ chainProof: null, loadSharedVerification }),
 }));
 vi.mock("./hooks/useOpenDisputeCount", () => ({
-  useOpenDisputeCount: () => 0,
+  useOpenDisputeCount: () => ({ status: 'known', count: 0 }),
 }));
 vi.mock("./stellar", () => ({ CONTRACT_NETWORK_PASSPHRASE: "test-network" }));
 vi.mock("./provenance/provenanceModel", () => ({
@@ -90,8 +102,8 @@ describe("App browser history navigation", () => {
       videoHash: "a".repeat(64),
       proofId: "b".repeat(64),
       metadataHash: "c".repeat(64),
-      network: "test-network",
-      contractId: "test-contract",
+      network: TESTNET_PASSPHRASE,
+      contractId: TEST_CONTRACT_ID,
     });
     if (!shareLink.ok)
       throw new Error("Expected a valid share-link test fixture");
@@ -110,5 +122,30 @@ describe("App browser history navigation", () => {
     expect(
       await screen.findByRole("heading", { name: "Batch Workspace" }),
     ).toBeInTheDocument();
+  });
+
+  it("shows a distinct alert and skips loading when a shared link has an invalid contract or network", () => {
+    const encoded = encodeVerificationSharePayload({
+      protocol: SHARE_LINK_PROTOCOL,
+      version: SHARE_LINK_VERSION,
+      videoHash: "a".repeat(64),
+      proofId: "b".repeat(64),
+      metadataHash: "c".repeat(64),
+      network: TESTNET_PASSPHRASE,
+      contractId: "not-a-valid-contract",
+    });
+
+    window.history.replaceState(null, "", `/#verify?p=${encoded}`);
+    render(<App />);
+
+    expect(
+      screen.getByRole("heading", { name: "Verify Artifact" }),
+    ).toBeInTheDocument();
+    const banner = document.getElementById("share-link-error-banner");
+    expect(banner).not.toBeNull();
+    expect(banner).toHaveAttribute("role", "alert");
+    expect(banner).toHaveAttribute("data-error-code", "INVALID_CONTRACT_ID");
+    expect(banner).toHaveTextContent(/invalid verification link/i);
+    expect(loadSharedVerification).not.toHaveBeenCalled();
   });
 });

@@ -10,7 +10,9 @@ Two kinds of credential can authorize a registration:
 
 Scoped keys are configured as SHA-256 *digests*, never plaintext, so a leaked
 environment dump or config file does not yield a usable credential. The wire
-format is ``<G-address>:<sha256-hex>`` entries separated by commas.
+format is ``<G-address>:<sha256-hex>[:<iso8601-not-after>]`` entries separated
+by commas, where the optional third field is an ISO-8601 timestamp with a
+timezone (e.g. ``2026-12-31T23:59:59Z``).
 
 Nothing here logs or returns token material, digests, or addresses; failures are
 described by a stable reason code only.
@@ -21,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Final
 
 from strkey import validate_source_address
@@ -50,6 +53,7 @@ class ScopedKey:
 
     owner: str
     digest: bytes
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,7 @@ class RegistrationPrincipal:
     """Who is registering. ``owner`` is ``None`` for the legacy unscoped key."""
 
     owner: str | None
+    expires_at: datetime | None = None
 
     @property
     def is_scoped(self) -> bool:
@@ -84,7 +89,7 @@ def parse_scoped_keys(raw: str | None) -> tuple[ScopedKey, ...]:
     parsed: list[ScopedKey] = []
     seen_digests: set[bytes] = set()
     for position, entry in enumerate(entries, start=1):
-        owner_text, separator, digest_text = entry.partition(":")
+        owner_text, separator, rest = entry.partition(":")
         if not separator:
             raise RuntimeError(f"REGISTER_SCOPED_KEYS entry {position} must be <address>:<sha256-hex>")
         try:
@@ -93,6 +98,7 @@ def parse_scoped_keys(raw: str | None) -> tuple[ScopedKey, ...]:
             raise RuntimeError(
                 f"REGISTER_SCOPED_KEYS entry {position} has an invalid Stellar G-address"
             ) from exc
+        digest_text, has_expiry, expiry_text = rest.partition(":")
         digest_text = digest_text.strip().lower()
         if len(digest_text) != _DIGEST_HEX_LEN or any(c not in _HEX_DIGITS for c in digest_text):
             raise RuntimeError(f"REGISTER_SCOPED_KEYS entry {position} digest must be 64 hex characters")
@@ -100,8 +106,26 @@ def parse_scoped_keys(raw: str | None) -> tuple[ScopedKey, ...]:
         if digest in seen_digests:
             # One credential must map to one owner, or ownership is ambiguous.
             raise RuntimeError(f"REGISTER_SCOPED_KEYS entry {position} reuses another entry's digest")
+        expires_at: datetime | None = None
+        if has_expiry:
+            expiry_raw = expiry_text.strip()
+            if not expiry_raw:
+                raise RuntimeError(
+                    f"REGISTER_SCOPED_KEYS entry {position} has an invalid expiry timestamp"
+                )
+            try:
+                parsed_expiry = datetime.fromisoformat(expiry_raw.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"REGISTER_SCOPED_KEYS entry {position} has an invalid expiry timestamp"
+                ) from exc
+            if parsed_expiry.tzinfo is None:
+                raise RuntimeError(
+                    f"REGISTER_SCOPED_KEYS entry {position} expiry timestamp must include a timezone"
+                )
+            expires_at = parsed_expiry.astimezone(timezone.utc)
         seen_digests.add(digest)
-        parsed.append(ScopedKey(owner=owner, digest=digest))
+        parsed.append(ScopedKey(owner=owner, digest=digest, expires_at=expires_at))
     return tuple(parsed)
 
 
@@ -123,10 +147,12 @@ def authenticate(
     presented_digest = hashlib.sha256(presented).digest()
 
     matched_owner: str | None = None
+    matched_expires_at: datetime | None = None
     scoped_match = False
     for entry in scoped_keys:
         if hmac.compare_digest(presented_digest, entry.digest):
             matched_owner = entry.owner
+            matched_expires_at = entry.expires_at
             scoped_match = True
 
     legacy_match = False
@@ -134,7 +160,7 @@ def authenticate(
         legacy_match = hmac.compare_digest(presented, legacy_key.encode("utf-8"))
 
     if scoped_match:
-        return RegistrationPrincipal(owner=matched_owner)
+        return RegistrationPrincipal(owner=matched_owner, expires_at=matched_expires_at)
     if legacy_match:
         return RegistrationPrincipal(owner=None)
     return None

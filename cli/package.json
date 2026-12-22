@@ -29,7 +29,8 @@
     "./receipt": "./dist/receipt.js",
     "./normalize": "./dist/normalize.js",
     "./signed-receipt": "./dist/signed-receipt.js",
-    "./proof-verify": "./dist/proof-verify.js"
+    "./proof-verify": "./dist/proof-verify.js",
+    "./compare-receipt": "./dist/compare-receipt.js"
   },
   "dependencies": {
     "@aztec/bb.js": "^0.87.0",
@@ -37,11 +38,11 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^24.12.3",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.1",
-    "eslint": "^10.3.0",
+    "eslint": "^10.17.0",
     "typescript": "~6.0.2",
-    "typescript-eslint": "^8.71.2",
+    "typescript-eslint": "^8.76.0",
     "vitest": "^3.2.7"
   }
 }

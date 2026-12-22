@@ -6,8 +6,8 @@ Usage (run from ``backend/`` with ``DATABASE_URL`` set)::
     python manage.py [--json] drift
     python manage.py [--json] retention (--dry-run | --run) [--batch-size N]
     python manage.py [--json] reconcile [--limit N]
-    python manage.py [--json] rebuild-index [--limit N]
-    python manage.py [--json] projection-reconcile --start-ledger N --end-ledger N --contract-id ID
+    python manage.py [--json] webhook-dead-letter [--limit N]
+    python manage.py [--json] webhook-dead-letter --requeue ID [ID ...] [--dry-run]
 
 Exit codes:
 
@@ -133,13 +133,34 @@ def _cmd_drift(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 def _cmd_retention(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     import db
+    from streaming_upload import (
+        preview_upload_session_retention,
+        purge_expired_upload_sessions,
+    )
+
+    session_limit = getattr(args, "session_limit", None)
 
     if args.dry_run:
+        preview = preview_upload_session_retention(limit=session_limit)
         return EXIT_OK, {
             "command": "retention",
             "ok": True,
             "dry_run": True,
             "expired": db.count_expired_events(),
+            "upload_sessions": {
+                "expired": preview.expired_count,
+                "reclaimable_bytes": preview.reclaimable_bytes,
+                "active_skipped": preview.active_skipped_count,
+                "sessions": [
+                    {
+                        "session_id": s["session_id"],
+                        "age_seconds": s["age_seconds"],
+                        "chunk_count": s["chunk_count"],
+                        "reclaimable_bytes": s["reclaimable_bytes"],
+                    }
+                    for s in preview.expired_sessions
+                ],
+            },
         }
 
     batch_size = args.batch_size
@@ -157,6 +178,10 @@ def _cmd_retention(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if len(receipts) < batch_size:
             break
 
+    purged_sessions, reclaimed_bytes, active_skipped = purge_expired_upload_sessions(
+        limit=session_limit
+    )
+
     return EXIT_OK, {
         "command": "retention",
         "ok": True,
@@ -164,6 +189,11 @@ def _cmd_retention(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "batch_size": batch_size,
         "batches": batches,
         "deleted": deleted,
+        "upload_sessions": {
+            "deleted": purged_sessions,
+            "reclaimed_bytes": reclaimed_bytes,
+            "active_skipped": active_skipped,
+        },
     }
 
 
@@ -211,6 +241,40 @@ def _cmd_projection_reconcile(args: argparse.Namespace) -> tuple[int, dict[str, 
     }
 
 
+def _cmd_webhook_dead_letter(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    import webhook
+
+    if args.requeue:
+        if len(args.requeue) > webhook.DEAD_LETTER_REQUEUE_MAX_BATCH:
+            return EXIT_USAGE, {
+                "command": "webhook-dead-letter",
+                "ok": False,
+                "error": (
+                    "at most "
+                    f"{webhook.DEAD_LETTER_REQUEUE_MAX_BATCH} deliveries can be "
+                    "requeued at once"
+                ),
+            }
+        result = webhook.requeue_dead_lettered_deliveries(
+            args.requeue, dry_run=args.dry_run
+        )
+        return EXIT_OK, {
+            "command": "webhook-dead-letter",
+            "ok": True,
+            "action": "requeue",
+            **result,
+        }
+
+    deliveries = webhook.list_dead_lettered_deliveries(limit=args.limit)
+    return EXIT_OK, {
+        "command": "webhook-dead-letter",
+        "ok": True,
+        "action": "list",
+        "count": len(deliveries),
+        "deliveries": deliveries,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="manage.py",
@@ -240,6 +304,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="rows per purge batch (default: HARPOCRATES_RETENTION_BATCH_SIZE)",
     )
+    retention.add_argument(
+        "--session-limit",
+        type=_positive_int,
+        default=500,
+        help="maximum expired upload sessions to preview or purge (default: 500)",
+    )
     retention.set_defaults(handler=_cmd_retention)
 
     reconcile = sub.add_parser("reconcile", help="reconcile pending registration txs")
@@ -251,12 +321,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     reconcile.set_defaults(handler=_cmd_reconcile)
 
-    rebuild = sub.add_parser(
-        "rebuild-index",
-        help="dry-run an index rebuild and report differences (live index untouched)",
+    webhook_dead_letter = sub.add_parser(
+        "webhook-dead-letter",
+        help="list or requeue dead-lettered webhook deliveries",
     )
-    rebuild.add_argument("--limit", type=_positive_int, default=1000)
-    rebuild.set_defaults(handler=_cmd_rebuild_index)
+    webhook_dead_letter.add_argument(
+        "--requeue",
+        type=_positive_int,
+        nargs="+",
+        metavar="ID",
+        default=None,
+        help="delivery ids to move back to pending (default: list only)",
+    )
+    webhook_dead_letter.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="report what would be requeued without modifying deliveries",
+    )
+    webhook_dead_letter.add_argument(
+        "--limit",
+        type=_bounded_positive_int(1_000),
+        default=100,
+        help="maximum dead-lettered deliveries to list (default: 100, maximum: 1000)",
+    )
+    webhook_dead_letter.set_defaults(handler=_cmd_webhook_dead_letter)
 
     projection_reconcile = sub.add_parser(
         "projection-reconcile",
@@ -292,6 +380,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     projection_reconcile.set_defaults(handler=_cmd_projection_reconcile)
 
+    rebuild = sub.add_parser(
+        "rebuild-index",
+        help="dry-run an index rebuild and report differences (live index untouched)",
+    )
+    rebuild.add_argument("--limit", type=_positive_int, default=1000)
+    rebuild.set_defaults(handler=_cmd_rebuild_index)
+
     return parser
 
 
@@ -307,6 +402,14 @@ def _render_text(payload: dict[str, Any]) -> str:
         if isinstance(value, list):
             lines.append(f"{key}: {len(value)}")
             lines.extend(f"  - {_format_value(item)}" for item in value)
+        elif isinstance(value, dict):
+            lines.append(f"{key}:")
+            for sub_k, sub_v in value.items():
+                if isinstance(sub_v, list):
+                    lines.append(f"  {sub_k}: {len(sub_v)}")
+                    lines.extend(f"    - {_format_value(item)}" for item in sub_v)
+                else:
+                    lines.append(f"  {sub_k}: {_format_value(sub_v)}")
         else:
             lines.append(f"{key}: {_format_value(value)}")
     return "\n".join(lines)

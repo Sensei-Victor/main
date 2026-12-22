@@ -101,14 +101,17 @@ typed `TimestampSources` object using the following mapping:
 | `0x00` | false | false | false |
 | `0x01` | false | true | false |
 | `0x02` | true | false | false |
-| `@0x03` | true | true | false |
+| `0x03` | true | true | false |
 | `0x04` | false | false | true |
 | `0x05` | false | true | true |
 | `0x06` | true | false | true |
 | `0x07` | true | true | true |
 
 Any bits outside `0x07` are ignored by the decoder (forward-compatible with
-future source flags). Decoding is covered by unit tests for all eight combinations.
+future source flags). Input that is not a non-negative integer (negative,
+`NaN`, `Infinity`, or fractional such as `3.7`) is invalid and decodes to all
+`false`; fractional input is rejected, not truncated. Decoding is covered by
+unit tests for all eight combinations (`frontend/src/lib/timeAttestation.test.ts`).
 
 ### Result handling
 

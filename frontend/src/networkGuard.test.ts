@@ -6,13 +6,20 @@
  *  - Wallet on Mainnet while contract is on Testnet → blocked with guidance
  *  - Wallet returns empty string (locked / unsupported extension) → blocked with guidance
  *  - Wallet returns null or undefined → blocked with same guidance as empty string
- *  - Any future unknown passphrase falls back to raw passphrase in the message
+ *  - Any future unknown passphrase is rendered as a labelled custom network with a bounded preview
  *  - assertNetworkMatch throws NetworkMismatchError on mismatch
  *  - assertNetworkMatch does not throw on match
  */
 
 import { describe, it, expect } from 'vitest'
-import { checkNetworkMatch, networkName, assertNetworkMatch, NetworkMismatchError } from './networkGuard'
+import {
+  checkNetworkMatch,
+  isKnownNetworkPassphrase,
+  networkName,
+  assertNetworkMatch,
+  NetworkMismatchError,
+  MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH,
+} from './networkGuard'
 
 // Network passphrases used by the Stellar SDK.
 const TESTNET = 'Test SDF Network ; September 2015'
@@ -45,8 +52,54 @@ describe('networkName', () => {
     expect(networkName(STANDALONE)).toBe('Standalone')
   })
 
-  it('returns the raw passphrase for unknown networks', () => {
-    expect(networkName(UNKNOWN)).toBe(UNKNOWN)
+  it('labels short unknown passphrases as a custom network', () => {
+    expect(networkName(UNKNOWN)).toBe(`Custom network ("${UNKNOWN}")`)
+  })
+
+  it('bounds long unknown passphrases with an ellipsis preview', () => {
+    const longPassphrase = 'Custom Enterprise Stellar Network ; ' + 'X'.repeat(80)
+    const label = networkName(longPassphrase)
+
+    expect(label.startsWith('Custom network ("')).toBe(true)
+    expect(label.endsWith('…")')).toBe(true)
+    expect(label).not.toContain(longPassphrase)
+
+    const preview = label.slice('Custom network ("'.length, -'")'.length)
+    expect(preview.length).toBeLessThanOrEqual(MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH)
+  })
+
+  it('does not truncate an unknown passphrase at the exact preview length boundary', () => {
+    const exactBoundary = 'A'.repeat(MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH)
+    expect(networkName(exactBoundary)).toBe(`Custom network ("${exactBoundary}")`)
+
+    const overBoundary = 'A'.repeat(MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH + 1)
+    expect(networkName(overBoundary)).toBe(
+      `Custom network ("${'A'.repeat(MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH - 1)}…")`,
+    )
+  })
+
+  it('normalizes control characters and repeated whitespace in unknown passphrases', () => {
+    const noisy = 'Private\nNetwork\t\r  With\u0000Controls'
+    expect(networkName(noisy)).toBe('Custom network ("Private Network With Controls")')
+  })
+
+  it('returns "Custom network" when an unknown passphrase is empty or control-only', () => {
+    expect(networkName('')).toBe('Custom network')
+    expect(networkName(' \t\n\r ')).toBe('Custom network')
+  })
+})
+
+describe('isKnownNetworkPassphrase', () => {
+  it('accepts all known Stellar network passphrases', () => {
+    for (const passphrase of [TESTNET, MAINNET, FUTURENET, SANDBOX, STANDALONE]) {
+      expect(isKnownNetworkPassphrase(passphrase)).toBe(true)
+    }
+  })
+
+  it('rejects unknown passphrases and Object.prototype keys', () => {
+    expect(isKnownNetworkPassphrase(UNKNOWN)).toBe(false)
+    expect(isKnownNetworkPassphrase('')).toBe(false)
+    expect(isKnownNetworkPassphrase('toString')).toBe(false)
   })
 })
 
@@ -97,13 +150,19 @@ describe('checkNetworkMatch – mismatched passphrases', () => {
     expect(result.reason).toContain('Testnet')
   })
 
-  it('uses the raw passphrase in the message for unknown networks', () => {
-    const result = checkNetworkMatch(UNKNOWN, TESTNET)
+  it('labels and bounds unknown wallet passphrases while keeping remediation unchanged', () => {
+    const longUnknown = 'My Private Network ; ' + 'Z'.repeat(80)
+    const result = checkNetworkMatch(longUnknown, TESTNET)
     expect(result.ok).toBe(false)
     if (result.ok) return
 
-    // The unknown passphrase should appear verbatim in the reason.
-    expect(result.reason).toContain(UNKNOWN)
+    expect(result.reason).toContain('Custom network ("')
+    expect(result.reason).toContain('…")')
+    expect(result.reason).not.toContain(longUnknown)
+    expect(result.reason).toContain('Testnet')
+    expect(result.remediation).toBe(
+      'Open Freighter, switch to Testnet, then reconnect your wallet.',
+    )
   })
 })
 

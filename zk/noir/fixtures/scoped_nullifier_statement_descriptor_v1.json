@@ -1,0 +1,155 @@
+{
+  "descriptor_sha256": "4f5eef2aabee7e2b261eaf3d4dbce91e127eb5aa253c7e8087dabf865155768f",
+  "encodings": {
+    "circuit_version": "CURRENT_CIRCUIT_VERSION as Field; value 2",
+    "credential_root": "pedersen([credential_secret])",
+    "domain_tag": "harpocrates_common::expected_domain_tag()",
+    "nullifier": "pedersen([credential_secret, nullifier_secret, pedersen([SHA256_ID, video_hash_hi, video_hash_lo, pedersen([SCOPED_NULLIFIER_V1, verifier_scope, epoch])])])"
+  },
+  "format": "harpocrates.scoped-nullifier-statement-descriptor",
+  "helper": {
+    "function": "silent_witness_helper.main",
+    "private_inputs": [
+      {
+        "name": "credential_secret",
+        "type": "Field",
+        "visibility": "private"
+      },
+      {
+        "name": "nullifier_secret",
+        "type": "Field",
+        "visibility": "private"
+      },
+      {
+        "name": "video_hash_hi",
+        "type": "Field",
+        "visibility": "private"
+      },
+      {
+        "name": "video_hash_lo",
+        "type": "Field",
+        "visibility": "private"
+      },
+      {
+        "name": "verifier_scope",
+        "type": "Field",
+        "visibility": "private"
+      },
+      {
+        "name": "epoch",
+        "type": "Field",
+        "visibility": "private"
+      }
+    ],
+    "public_outputs": [
+      {
+        "name": "credential_root",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "nullifier",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "domain_tag",
+        "type": "Field",
+        "visibility": "public"
+      }
+    ]
+  },
+  "id": "silent_witness/scoped-v2",
+  "main": {
+    "function": "silent_witness.main",
+    "private_inputs": [
+      {
+        "name": "credential_secret",
+        "type": "Field",
+        "visibility": "private"
+      },
+      {
+        "name": "nullifier_secret",
+        "type": "Field",
+        "visibility": "private"
+      }
+    ],
+    "public_inputs": [
+      {
+        "name": "video_hash_hi",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "video_hash_lo",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "credential_root",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "nullifier",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "verifier_scope",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "epoch",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "domain_tag",
+        "type": "Field",
+        "visibility": "public"
+      },
+      {
+        "name": "circuit_version",
+        "type": "Field",
+        "visibility": "public"
+      }
+    ]
+  },
+  "public_input_order": [
+    "video_hash_hi",
+    "video_hash_lo",
+    "credential_root",
+    "nullifier",
+    "verifier_scope",
+    "epoch",
+    "domain_tag",
+    "circuit_version"
+  ],
+  "reviewed_artifact_bindings": [
+    {
+      "normalized_sha256": "465e556f5904e7bc5404cfb7557e5648949df36b504d7b7b0a218257cf83d509",
+      "path": "frontend/public/noir/silent_witness.json"
+    },
+    {
+      "normalized_sha256": "a141350e3c2f83fb4d30c9c4c6ba81ff6ef0400a39e81b7a583bf36754719df8",
+      "path": "frontend/public/noir/silent_witness_helper.json"
+    }
+  ],
+  "source_bindings": [
+    {
+      "path": "zk/noir/harpocrates_common/src/lib.nr",
+      "sha256": "b1b3ea3a8f88b284c07048739fe9fef6b643252c53240ed7beefecb2abc28961"
+    },
+    {
+      "path": "zk/noir/silent_witness/src/main.nr",
+      "sha256": "69530aeda5ea348b05e41b63275deb50bc5f51c990ba564f23bca9db8ca8c704"
+    },
+    {
+      "path": "zk/noir/silent_witness_helper/src/main.nr",
+      "sha256": "a37d2a5859cb605ff7f957209abb59879053794f70ac20326aad181b934ea854"
+    }
+  ],
+  "version": 1
+}
