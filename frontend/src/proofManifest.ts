@@ -1,4 +1,5 @@
 import type { IdentityTier } from './stellarTypes'
+import { canonicalJson } from './canonicalJson'
 
 const MANIFEST_VERSION = 2
 
@@ -94,11 +95,12 @@ export function createProofManifest(input: ProofManifestInput): ProofManifest {
 /**
  * Serialise a proof manifest to a deterministic JSON string.
  *
- * Keys are sorted alphabetically so the output is stable across runs and
- * engines, which is critical for downstream hash verification.
+ * Uses the shared canonical JSON encoding (recursive key sorting, ASCII
+ * escaping, digest folding and non-finite rejection) pinned by
+ * `devx/fixtures/canonical-json/vectors.json`.
  */
 export function serializeManifest(manifest: ProofManifest): string {
-  return JSON.stringify(manifest, Object.keys(manifest).sort())
+  return canonicalJson(manifest)
 }
 
 /**

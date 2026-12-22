@@ -41,6 +41,7 @@ export type CircuitInputErrorCode =
   | 'artifact_mismatch'
   | 'invalid_proof_output'
   | 'circuit_load_failed'
+  | 'artifact_unavailable'
   | 'proof_worker_memory_exceeded'
   | 'proof_generation_failed'
 

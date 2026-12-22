@@ -24,9 +24,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence, TextIO
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LOCK = REPO_ROOT / "zk" / "toolchain.lock.json"
@@ -51,6 +52,11 @@ EXIT_OK = 0
 EXIT_DRIFT = 1
 EXIT_USAGE = 2
 EXIT_FATAL = 3
+# Stable, documented exit codes for machine consumers (see zk/noir/README.md).
+# EXIT_MISSING_TOOL: a required external tool (nargo/bb) is absent or unusable.
+# EXIT_DIGEST_DRIFT: toolchain version or artifact digest drifted from the lock/manifest.
+EXIT_MISSING_TOOL = 4
+EXIT_DIGEST_DRIFT_CODE = 5
 
 HERMETIC_ENV = {
     "SOURCE_DATE_EPOCH": "0",
@@ -137,15 +143,20 @@ def check_toolchain(
             env=get_hermetic_env(),
         )
     except FileNotFoundError as exc:
-        raise BuildError("nargo not on PATH; see zk/noir/README.md") from exc
+        raise BuildError(
+            "nargo not on PATH; see zk/noir/README.md", exit_code=EXIT_MISSING_TOOL
+        ) from exc
 
     if proc_nargo.returncode != 0:
-        raise BuildError("nargo not on PATH; see zk/noir/README.md")
+        raise BuildError(
+            "nargo not on PATH; see zk/noir/README.md", exit_code=EXIT_MISSING_TOOL
+        )
 
     actual_nargo = extract_semver((proc_nargo.stdout or "") + (proc_nargo.stderr or ""))
     if actual_nargo != expected_nargo:
         raise BuildError(
-            f"nargo version drift: expected {expected_nargo}, found {actual_nargo or 'unknown'}"
+            f"nargo version drift: expected {expected_nargo}, found {actual_nargo or 'unknown'}",
+            exit_code=EXIT_DIGEST_DRIFT_CODE,
         )
 
     # Verify bb
@@ -158,15 +169,20 @@ def check_toolchain(
             env=get_hermetic_env(),
         )
     except FileNotFoundError as exc:
-        raise BuildError("bb not on PATH; see zk/noir/README.md") from exc
+        raise BuildError(
+            "bb not on PATH; see zk/noir/README.md", exit_code=EXIT_MISSING_TOOL
+        ) from exc
 
     if proc_bb.returncode != 0:
-        raise BuildError("bb not on PATH; see zk/noir/README.md")
+        raise BuildError(
+            "bb not on PATH; see zk/noir/README.md", exit_code=EXIT_MISSING_TOOL
+        )
 
     actual_bb = extract_semver((proc_bb.stdout or "") + (proc_bb.stderr or ""))
     if actual_bb != expected_bb:
         raise BuildError(
-            f"bb version drift: expected {expected_bb}, found {actual_bb or 'unknown'}"
+            f"bb version drift: expected {expected_bb}, found {actual_bb or 'unknown'}",
+            exit_code=EXIT_DIGEST_DRIFT_CODE,
         )
 
     signal("toolchain.pinned", detail=f"nargo={actual_nargo} bb={actual_bb}")
@@ -345,6 +361,214 @@ def run_manifest_tool(
     return proc.returncode
 
 
+def _stage_build_outputs(repo_root: Path, isolated_dir: Path, lock_path: Path) -> None:
+    """Copy declared build artifacts and provenance sources into an isolated output directory."""
+    lock = load_toolchain_lock(lock_path)
+    isolated_dir.mkdir(parents=True, exist_ok=True)
+
+    for entry in lock.get("artifacts", []):
+        rel_path = entry.get("path")
+        if not rel_path:
+            continue
+        src = repo_root / rel_path
+        if src.is_file():
+            dst = isolated_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    for pattern in lock.get("provenance_sources", {}).get("globs", []):
+        for src in sorted(repo_root.glob(pattern)):
+            if src.is_file():
+                rel = src.relative_to(repo_root)
+                dst = isolated_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+
+def run_two_build_comparison(
+    *,
+    toolchain: ToolchainInfo,
+    lock_path: Path,
+    manifest_path: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    report_path: Path | None = None,
+    report_format: str = "json",
+    allow_metadata_drift: bool = False,
+) -> int:
+    """Run two clean builds in isolated output directories and compare canonical digests."""
+    with tempfile.TemporaryDirectory() as work_dir:
+        work = Path(work_dir)
+        build_1_dir = work / "build_1"
+        build_2_dir = work / "build_2"
+        first_manifest = work / "first.json"
+        second_manifest = work / "second.json"
+
+        build_all_circuits("first", toolchain, repo_root=repo_root, runner=runner)
+        _stage_build_outputs(repo_root, build_1_dir, lock_path)
+        status = run_manifest_tool(
+            ["--lock", str(lock_path), "write", "--root", str(build_1_dir), "--output", str(first_manifest)],
+            repo_root=repo_root,
+            runner=runner,
+        )
+        if status != 0:
+            raise BuildError("manifest write failed on first build", exit_code=status)
+
+        build_all_circuits("second", toolchain, repo_root=repo_root, runner=runner)
+        _stage_build_outputs(repo_root, build_2_dir, lock_path)
+        status = run_manifest_tool(
+            ["--lock", str(lock_path), "write", "--root", str(build_2_dir), "--output", str(second_manifest)],
+            repo_root=repo_root,
+            runner=runner,
+        )
+        if status != 0:
+            raise BuildError("manifest write failed on second build", exit_code=status)
+
+        compare_args = [
+            "--lock",
+            str(lock_path),
+            "compare",
+            str(first_manifest),
+            str(second_manifest),
+            "--first-dir",
+            "build_1",
+            "--second-dir",
+            "build_2",
+        ]
+        if report_path is not None:
+            compare_args.extend(["--report", str(report_path), "--report-format", report_format])
+        if allow_metadata_drift:
+            compare_args.append("--allow-metadata-drift")
+
+        compare_status = run_manifest_tool(
+            compare_args,
+            repo_root=repo_root,
+            runner=runner,
+        )
+        if compare_status != 0:
+            signal("run.failed", detail="builds are not reproducible")
+            return compare_status
+
+        publish_manifest_file(
+            second_manifest,
+            manifest_path,
+            lock_path,
+            repo_root=repo_root,
+            runner=runner,
+        )
+        signal("run.ok", detail="reproducible; manifest written")
+        return EXIT_OK
+
+
+@contextmanager
+def _staged_manifest_path(manifest_path: Path) -> Iterator[Path]:
+    """Yield a staging path on the target's filesystem for atomic replacement."""
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(
+        tempfile.mkdtemp(prefix=f".{manifest_path.name}.", dir=str(manifest_path.parent))
+    )
+    try:
+        yield staging_dir / manifest_path.name
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _display_path(path: Path, repo_root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(repo_root.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def promote_staged_manifest(
+    staged: Path,
+    manifest_path: Path,
+    lock_path: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verify: bool = True,
+) -> None:
+    """Verify a staged manifest, then atomically publish it over ``manifest_path``.
+
+    Verification re-digests the built tree through the manifest tool, so a
+    staged manifest that does not match what was built never replaces the
+    previous one. ``os.replace`` is atomic on the same filesystem, so readers
+    see either the old manifest or the verified new one.
+    """
+    if verify:
+        status = run_manifest_tool(
+            ["--lock", str(lock_path), "verify", "--manifest", str(staged)],
+            repo_root=repo_root,
+            runner=runner,
+        )
+        if status != 0:
+            raise BuildError(
+                "staged manifest failed verification; previous manifest retained",
+                exit_code=status,
+            )
+    os.replace(staged, manifest_path)
+    signal("manifest.promoted", path=_display_path(manifest_path, repo_root))
+
+
+def write_manifest_atomically(
+    lock_path: Path,
+    manifest_path: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verify: bool = True,
+) -> None:
+    """Write, verify, and atomically publish a fresh artifact manifest."""
+    with _staged_manifest_path(manifest_path) as staged:
+        status = run_manifest_tool(
+            [
+                "--lock",
+                str(lock_path),
+                "write",
+                "--root",
+                str(repo_root),
+                "--output",
+                str(staged),
+            ],
+            repo_root=repo_root,
+            runner=runner,
+        )
+        if status != 0:
+            raise BuildError(
+                "manifest write failed; previous manifest retained", exit_code=status
+            )
+        if not staged.is_file():
+            raise BuildError("manifest write produced no output; previous manifest retained")
+        promote_staged_manifest(
+            staged,
+            manifest_path,
+            lock_path,
+            repo_root=repo_root,
+            runner=runner,
+            verify=verify,
+        )
+
+
+def publish_manifest_file(
+    source: Path,
+    manifest_path: Path,
+    lock_path: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verify: bool = True,
+) -> None:
+    """Verify and atomically publish an already-written manifest file."""
+    with _staged_manifest_path(manifest_path) as staged:
+        shutil.copyfile(source, staged)
+        promote_staged_manifest(
+            staged,
+            manifest_path,
+            lock_path,
+            repo_root=repo_root,
+            runner=runner,
+            verify=verify,
+        )
+
+
 def cmd_build(
     args: argparse.Namespace,
     repo_root: Path = REPO_ROOT,
@@ -392,13 +616,12 @@ def cmd_build(
 
     if mode == "single":
         build_all_circuits("single", toolchain, repo_root=repo_root, runner=runner)
-        status = run_manifest_tool(
-            ["--lock", str(lock_path), "write", "--output", str(manifest_path)],
+        write_manifest_atomically(
+            lock_path,
+            manifest_path,
             repo_root=repo_root,
             runner=runner,
         )
-        if status != 0:
-            raise BuildError("manifest write failed", exit_code=status)
         signal("run.ok", detail="manifest written")
         return EXIT_OK
 
@@ -415,42 +638,20 @@ def cmd_build(
         )
         return status
 
-    # Double build
-    with tempfile.TemporaryDirectory() as work_dir:
-        work = Path(work_dir)
-        first_manifest = work / "first.json"
-        second_manifest = work / "second.json"
-
-        build_all_circuits("first", toolchain, repo_root=repo_root, runner=runner)
-        status = run_manifest_tool(
-            ["--lock", str(lock_path), "write", "--output", str(first_manifest)],
-            repo_root=repo_root,
-            runner=runner,
-        )
-        if status != 0:
-            raise BuildError("manifest write failed on first build", exit_code=status)
-
-        build_all_circuits("second", toolchain, repo_root=repo_root, runner=runner)
-        status = run_manifest_tool(
-            ["--lock", str(lock_path), "write", "--output", str(second_manifest)],
-            repo_root=repo_root,
-            runner=runner,
-        )
-        if status != 0:
-            raise BuildError("manifest write failed on second build", exit_code=status)
-
-        compare_status = run_manifest_tool(
-            ["--lock", str(lock_path), "compare", str(first_manifest), str(second_manifest)],
-            repo_root=repo_root,
-            runner=runner,
-        )
-        if compare_status != 0:
-            signal("run.failed", detail="builds are not reproducible")
-            return compare_status
-
-        shutil.copyfile(second_manifest, manifest_path)
-        signal("run.ok", detail="reproducible; manifest written")
-        return EXIT_OK
+    # Double build in isolated output directories
+    report_path = Path(args.report) if getattr(args, "report", None) else None
+    report_format = getattr(args, "report_format", "json") or "json"
+    allow_metadata_drift = bool(getattr(args, "allow_metadata_drift", False))
+    return run_two_build_comparison(
+        toolchain=toolchain,
+        lock_path=lock_path,
+        manifest_path=manifest_path,
+        repo_root=repo_root,
+        runner=runner,
+        report_path=report_path,
+        report_format=report_format,
+        allow_metadata_drift=allow_metadata_drift,
+    )
 
 
 def cmd_sign_release(args: argparse.Namespace, repo_root: Path = REPO_ROOT) -> int:
@@ -588,20 +789,22 @@ def _generate_silent_witness(
     if not re.match(r"^[0-9a-fA-F]{64}$", video_hash):
         raise BuildError("video hash must be a 32-byte hex string", exit_code=EXIT_USAGE)
 
-    hi_hex = video_hash[:32]
-    lo_hex = video_hash[32:]
-    hi_dec = str(int(hi_hex, 16))
-    lo_dec = str(int(lo_hex, 16))
+    hi_dec = str(int(video_hash[:32], 16))
+    lo_dec = str(int(video_hash[32:], 16))
+    helper_source = repo_root / "zk" / "noir" / "silent_witness_helper"
+    circuit_source = repo_root / "zk" / "noir" / "silent_witness"
 
-    helper_dir = repo_root / "zk" / "noir" / "silent_witness_helper"
-    circuit_dir = repo_root / "zk" / "noir" / "silent_witness"
-    helper_toml = helper_dir / "Prover.toml"
-    circuit_toml = circuit_dir / "Prover.toml"
+    # TemporaryDirectory creates a private (0700) root. All witness inputs,
+    # intermediate artifacts and tool output stay inside this request's tree.
+    with tempfile.TemporaryDirectory(prefix="harpocrates-proof-") as work_dir:
+        work = Path(work_dir)
+        helper_dir = work / "silent_witness_helper"
+        circuit_dir = work / "silent_witness"
+        shutil.copytree(helper_source, helper_dir)
+        shutil.copytree(circuit_source, circuit_dir)
 
-    helper_backup = helper_toml.read_text(encoding="utf-8") if helper_toml.is_file() else None
-    circuit_backup = circuit_toml.read_text(encoding="utf-8") if circuit_toml.is_file() else None
-
-    try:
+        helper_toml = helper_dir / "Prover.toml"
+        circuit_toml = circuit_dir / "Prover.toml"
         helper_toml.write_text(
             f'credential_secret = "{credential_secret}"\n'
             f'nullifier_secret = "{nullifier_secret}"\n'
@@ -609,6 +812,7 @@ def _generate_silent_witness(
             f'video_hash_lo = "{lo_dec}"\n',
             encoding="utf-8",
         )
+        helper_toml.chmod(0o600)
 
         proc_helper = run_command(
             ["nargo", "execute", "generated_helper"],
@@ -616,15 +820,13 @@ def _generate_silent_witness(
             "silent_witness_helper execution failed",
             runner=runner,
         )
-        combined_out = proc_helper.stdout + proc_helper.stderr
-        raw_fields = re.findall(r"Field\((-?\d+)\)", combined_out)
-        values = [int(v) % BN254_MODULUS for v in raw_fields]
+        raw_fields = re.findall(r"Field\((-?\d+)\)", proc_helper.stdout + proc_helper.stderr)
+        values = [int(value) % BN254_MODULUS for value in raw_fields]
         if len(values) != 2:
-            raise BuildError(f"Expected 2 Field values from helper, got {len(values)}: {values}")
+            raise BuildError(f"Expected 2 Field values from helper, got {len(values)}")
 
         credential_root = f"0x{values[0]:064x}"
         nullifier = f"0x{values[1]:064x}"
-
         circuit_toml.write_text(
             f'credential_secret = "{credential_secret}"\n'
             f'nullifier_secret = "{nullifier_secret}"\n'
@@ -634,25 +836,18 @@ def _generate_silent_witness(
             f'nullifier = "{nullifier}"\n',
             encoding="utf-8",
         )
+        circuit_toml.chmod(0o600)
 
         run_command(["nargo", "check"], circuit_dir, "nargo check failed", runner=runner)
         run_command(["nargo", "execute", "witness"], circuit_dir, "witness execution failed", runner=runner)
         run_command(
             [
-                "bb",
-                "prove",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--bytecode_path",
-                "./target/silent_witness.json",
-                "--witness_path",
-                "./target/witness.gz",
-                "--output_path",
-                "./target",
-                "--output_format",
-                "bytes_and_fields",
+                "bb", "prove", "--scheme", toolchain.proving_scheme,
+                "--oracle_hash", toolchain.oracle_hash,
+                "--bytecode_path", "./target/silent_witness.json",
+                "--witness_path", "./target/witness.gz",
+                "--output_path", "./target",
+                "--output_format", "bytes_and_fields",
             ],
             circuit_dir,
             "bb prove failed",
@@ -660,39 +855,29 @@ def _generate_silent_witness(
         )
         run_command(
             [
-                "bb",
-                "verify",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--vk_path",
-                "./target/vk",
-                "--proof_path",
-                "./target/proof",
-                "--public_inputs_path",
-                "./target/public_inputs",
+                "bb", "verify", "--scheme", toolchain.proving_scheme,
+                "--oracle_hash", toolchain.oracle_hash,
+                "--vk_path", "./target/vk",
+                "--proof_path", "./target/proof",
+                "--public_inputs_path", "./target/public_inputs",
             ],
             circuit_dir,
             "bb verify failed",
             runner=runner,
         )
 
-        out_path = Path(output_dir) if output_dir else (circuit_dir / "target" / "generated" / video_hash.lower())
+        # Only public proof artifacts leave the private workspace.
+        out_path = Path(output_dir) if output_dir else (
+            circuit_source / "target" / "generated" / video_hash.lower()
+        )
         out_path.mkdir(parents=True, exist_ok=True)
-
-        proof_file = circuit_dir / "target" / "proof"
-        public_inputs_file = circuit_dir / "target" / "public_inputs"
-
         dst_proof = out_path / "proof"
         dst_public_inputs = out_path / "public_inputs"
-
-        shutil.copyfile(proof_file, dst_proof)
-        shutil.copyfile(public_inputs_file, dst_public_inputs)
+        shutil.copyfile(circuit_dir / "target" / "proof", dst_proof)
+        shutil.copyfile(circuit_dir / "target" / "public_inputs", dst_public_inputs)
 
         proof_bytes = dst_proof.read_bytes()
         public_inputs_bytes = dst_public_inputs.read_bytes()
-
         manifest = {
             "videoHash": video_hash.lower(),
             "credentialRoot": credential_root.removeprefix("0x"),
@@ -706,11 +891,6 @@ def _generate_silent_witness(
         }
         print(json.dumps(manifest))
         return EXIT_OK
-    finally:
-        if helper_backup is not None:
-            helper_toml.write_text(helper_backup, encoding="utf-8")
-        if circuit_backup is not None:
-            circuit_toml.write_text(circuit_backup, encoding="utf-8")
 
 
 def _generate_aggregator(
@@ -724,189 +904,151 @@ def _generate_aggregator(
 ) -> int:
     batch_count = len(video_hashes)
     if batch_count < 1 or batch_count > 8:
-        err = {
-            "protocol": "harpocrates",
-            "version": 1,
-            "type": "error",
+        print(json.dumps({
+            "protocol": "harpocrates", "version": 1, "type": "error",
             "reasonCode": "oversized",
             "detail": f"batch size must be between 1 and 8 (got {batch_count})",
-        }
-        print(json.dumps(err))
+        }))
         return EXIT_OK
 
-    for i, vh in enumerate(video_hashes):
-        if not re.match(r"^[0-9a-fA-F]{64}$", vh):
-            err = {
-                "protocol": "harpocrates",
-                "version": 1,
-                "type": "error",
+    for index, video_hash in enumerate(video_hashes):
+        if not re.match(r"^[0-9a-fA-F]{64}$", video_hash):
+            print(json.dumps({
+                "protocol": "harpocrates", "version": 1, "type": "error",
                 "reasonCode": "malformed",
-                "detail": f"video hash {i} must be a 32-byte hex string",
-            }
-            print(json.dumps(err))
+                "detail": f"video hash {index} must be a 32-byte hex string",
+            }))
             return EXIT_OK
 
-    helper_dir = repo_root / "zk" / "noir" / "silent_witness_aggregator_helper"
-    circuit_dir = repo_root / "zk" / "noir" / "silent_witness_aggregator"
-    helper_toml = helper_dir / "Prover.toml"
-    circuit_toml = circuit_dir / "Prover.toml"
-
-    helper_backup = helper_toml.read_text(encoding="utf-8") if helper_toml.is_file() else None
-    circuit_backup = circuit_toml.read_text(encoding="utf-8") if circuit_toml.is_file() else None
+    helper_source = repo_root / "zk" / "noir" / "silent_witness_aggregator_helper"
+    circuit_source = repo_root / "zk" / "noir" / "silent_witness_aggregator"
 
     try:
-        helper_content = [
-            f'credential_secret = "{credential_secret}"',
-            f'nullifier_secret = "{nullifier_secret}"',
-        ]
-        for i in range(batch_count):
-            vh = video_hashes[i]
-            hi_dec = str(int(vh[:32], 16))
-            lo_dec = str(int(vh[32:], 16))
-            helper_content.append(f'video_hash_hi_{i} = "{hi_dec}"')
-            helper_content.append(f'video_hash_lo_{i} = "{lo_dec}"')
-        for i in range(batch_count, 8):
-            helper_content.append(f'video_hash_hi_{i} = "0"')
-            helper_content.append(f'video_hash_lo_{i} = "0"')
+        with tempfile.TemporaryDirectory(prefix="harpocrates-proof-") as work_dir:
+            work = Path(work_dir)
+            helper_dir = work / "silent_witness_aggregator_helper"
+            circuit_dir = work / "silent_witness_aggregator"
+            shutil.copytree(helper_source, helper_dir)
+            shutil.copytree(circuit_source, circuit_dir)
 
-        helper_toml.write_text("\n".join(helper_content) + "\n", encoding="utf-8")
+            helper_content = [
+                f'credential_secret = "{credential_secret}"',
+                f'nullifier_secret = "{nullifier_secret}"',
+            ]
+            for index in range(8):
+                if index < batch_count:
+                    video_hash = video_hashes[index]
+                    hi_dec = str(int(video_hash[:32], 16))
+                    lo_dec = str(int(video_hash[32:], 16))
+                else:
+                    hi_dec = lo_dec = "0"
+                helper_content.extend([
+                    f'video_hash_hi_{index} = "{hi_dec}"',
+                    f'video_hash_lo_{index} = "{lo_dec}"',
+                ])
+            helper_toml = helper_dir / "Prover.toml"
+            helper_toml.write_text("\n".join(helper_content) + "\n", encoding="utf-8")
+            helper_toml.chmod(0o600)
 
-        proc_helper = run_command(
-            ["nargo", "execute", "generated_helper"],
-            helper_dir,
-            "silent_witness_aggregator_helper execution failed",
-            runner=runner,
-        )
-        combined_out = proc_helper.stdout + proc_helper.stderr
-        raw_fields = re.findall(r"Field\((-?\d+)\)", combined_out)
-        values = [int(v) % BN254_MODULUS for v in raw_fields]
-        if len(values) != 16:
-            err = {
-                "protocol": "harpocrates",
-                "version": 1,
-                "type": "error",
-                "reasonCode": "dependency-failure",
-                "detail": f"Expected 16 field values from aggregator helper, got {len(values)}",
-            }
-            print(json.dumps(err))
+            proc_helper = run_command(
+                ["nargo", "execute", "generated_helper"],
+                helper_dir,
+                "silent_witness_aggregator_helper execution failed",
+                runner=runner,
+            )
+            raw_fields = re.findall(r"Field\((-?\d+)\)", proc_helper.stdout + proc_helper.stderr)
+            values = [int(value) % BN254_MODULUS for value in raw_fields]
+            if len(values) != 16:
+                print(json.dumps({
+                    "protocol": "harpocrates", "version": 1, "type": "error",
+                    "reasonCode": "dependency-failure",
+                    "detail": f"Expected 16 field values from aggregator helper, got {len(values)}",
+                }))
+                return EXIT_OK
+
+            pairs = [f"0x{value:064x}" for value in values]
+            circuit_content = [
+                f'credential_secret = "{credential_secret}"',
+                f'nullifier_secret = "{nullifier_secret}"',
+            ]
+            for index in range(8):
+                credential_root = pairs[index * 2]
+                nullifier = pairs[index * 2 + 1]
+                if index < batch_count:
+                    video_hash = video_hashes[index]
+                    hi_dec = str(int(video_hash[:32], 16))
+                    lo_dec = str(int(video_hash[32:], 16))
+                else:
+                    hi_dec = lo_dec = "0"
+                circuit_content.extend([
+                    f'video_hash_hi_{index} = "{hi_dec}"',
+                    f'video_hash_lo_{index} = "{lo_dec}"',
+                    f'credential_root_{index} = "{credential_root}"',
+                    f'nullifier_{index} = "{nullifier}"',
+                ])
+            circuit_toml = circuit_dir / "Prover.toml"
+            circuit_toml.write_text("\n".join(circuit_content) + "\n", encoding="utf-8")
+            circuit_toml.chmod(0o600)
+
+            run_command(["nargo", "check"], circuit_dir, "nargo check failed", runner=runner)
+            run_command(["nargo", "execute", "witness"], circuit_dir, "witness execution failed", runner=runner)
+            run_command(
+                [
+                    "bb", "prove", "--scheme", toolchain.proving_scheme,
+                    "--oracle_hash", toolchain.oracle_hash,
+                    "--bytecode_path", "./target/silent_witness_aggregator.json",
+                    "--witness_path", "./target/witness.gz",
+                    "--output_path", "./target",
+                    "--output_format", "bytes_and_fields",
+                ],
+                circuit_dir,
+                "bb prove failed",
+                runner=runner,
+            )
+            run_command(
+                [
+                    "bb", "verify", "--scheme", toolchain.proving_scheme,
+                    "--oracle_hash", toolchain.oracle_hash,
+                    "--vk_path", "./target/vk",
+                    "--proof_path", "./target/proof",
+                    "--public_inputs_path", "./target/public_inputs",
+                ],
+                circuit_dir,
+                "bb verify failed",
+                runner=runner,
+            )
+
+            batch_id = hashlib.sha256(
+                " ".join([*video_hashes, credential_secret, nullifier_secret]).encode("utf-8")
+            ).hexdigest()
+            out_path = Path(output_dir) if output_dir else (
+                circuit_source / "target" / "generated" / f"batch-{batch_id}"
+            )
+            out_path.mkdir(parents=True, exist_ok=True)
+            dst_proof = out_path / "proof"
+            dst_public_inputs = out_path / "public_inputs"
+            shutil.copyfile(circuit_dir / "target" / "proof", dst_proof)
+            shutil.copyfile(circuit_dir / "target" / "public_inputs", dst_public_inputs)
+
+            proof_bytes = dst_proof.read_bytes()
+            public_inputs_bytes = dst_public_inputs.read_bytes()
+            print(json.dumps({
+                "protocol": "harpocrates", "version": 1,
+                "type": "aggregated_batch", "batchId": batch_id,
+                "batchSize": batch_count, "maxBatchSize": 8,
+                "videoHashes": [value.lower() for value in video_hashes],
+                "proof": proof_bytes.hex(), "publicInputs": public_inputs_bytes.hex(),
+                "proofBytes": len(proof_bytes), "publicInputBytes": len(public_inputs_bytes),
+                "proofPath": str(dst_proof), "publicInputsPath": str(dst_public_inputs),
+            }))
             return EXIT_OK
-
-        pairs = [f"0x{v:064x}" for v in values]
-
-        circuit_content = [
-            f'credential_secret = "{credential_secret}"',
-            f'nullifier_secret = "{nullifier_secret}"',
-        ]
-        for i in range(8):
-            cr_root = pairs[i * 2]
-            nullifier = pairs[i * 2 + 1]
-            if i < batch_count:
-                vh = video_hashes[i]
-                hi_dec = str(int(vh[:32], 16))
-                lo_dec = str(int(vh[32:], 16))
-            else:
-                hi_dec = "0"
-                lo_dec = "0"
-            circuit_content.append(f'video_hash_hi_{i} = "{hi_dec}"')
-            circuit_content.append(f'video_hash_lo_{i} = "{lo_dec}"')
-            circuit_content.append(f'credential_root_{i} = "{cr_root}"')
-            circuit_content.append(f'nullifier_{i} = "{nullifier}"')
-
-        circuit_toml.write_text("\n".join(circuit_content) + "\n", encoding="utf-8")
-
-        run_command(["nargo", "check"], circuit_dir, "nargo check failed", runner=runner)
-        run_command(["nargo", "execute", "witness"], circuit_dir, "witness execution failed", runner=runner)
-        run_command(
-            [
-                "bb",
-                "prove",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--bytecode_path",
-                "./target/silent_witness_aggregator.json",
-                "--witness_path",
-                "./target/witness.gz",
-                "--output_path",
-                "./target",
-                "--output_format",
-                "bytes_and_fields",
-            ],
-            circuit_dir,
-            "bb prove failed",
-            runner=runner,
-        )
-        run_command(
-            [
-                "bb",
-                "verify",
-                "--scheme",
-                toolchain.proving_scheme,
-                "--oracle_hash",
-                toolchain.oracle_hash,
-                "--vk_path",
-                "./target/vk",
-                "--proof_path",
-                "./target/proof",
-                "--public_inputs_path",
-                "./target/public_inputs",
-            ],
-            circuit_dir,
-            "bb verify failed",
-            runner=runner,
-        )
-
-        all_args_str = " ".join([*video_hashes, credential_secret, nullifier_secret])
-        batch_id = hashlib.sha256(all_args_str.encode("utf-8")).hexdigest()
-
-        out_path = Path(output_dir) if output_dir else (circuit_dir / "target" / "generated" / f"batch-{batch_id}")
-        out_path.mkdir(parents=True, exist_ok=True)
-
-        proof_file = circuit_dir / "target" / "proof"
-        public_inputs_file = circuit_dir / "target" / "public_inputs"
-
-        dst_proof = out_path / "proof"
-        dst_public_inputs = out_path / "public_inputs"
-
-        shutil.copyfile(proof_file, dst_proof)
-        shutil.copyfile(public_inputs_file, dst_public_inputs)
-
-        proof_bytes = dst_proof.read_bytes()
-        public_inputs_bytes = dst_public_inputs.read_bytes()
-
-        manifest = {
-            "protocol": "harpocrates",
-            "version": 1,
-            "type": "aggregated_batch",
-            "batchId": batch_id,
-            "batchSize": batch_count,
-            "maxBatchSize": 8,
-            "videoHashes": [vh.lower() for vh in video_hashes],
-            "proof": proof_bytes.hex(),
-            "publicInputs": public_inputs_bytes.hex(),
-            "proofBytes": len(proof_bytes),
-            "publicInputBytes": len(public_inputs_bytes),
-            "proofPath": str(dst_proof),
-            "publicInputsPath": str(dst_public_inputs),
-        }
-        print(json.dumps(manifest))
-        return EXIT_OK
     except Exception as exc:
-        err = {
-            "protocol": "harpocrates",
-            "version": 1,
-            "type": "error",
+        print(json.dumps({
+            "protocol": "harpocrates", "version": 1, "type": "error",
             "reasonCode": "dependency-failure",
             "detail": f"Aggregator script failed unexpectedly: {exc}",
-        }
-        print(json.dumps(err))
+        }))
         return EXIT_OK
-    finally:
-        if helper_backup is not None:
-            helper_toml.write_text(helper_backup, encoding="utf-8")
-        if circuit_backup is not None:
-            circuit_toml.write_text(circuit_backup, encoding="utf-8")
 
 
 def _generate_generic_circuit(
@@ -916,66 +1058,109 @@ def _generate_generic_circuit(
     repo_root: Path = REPO_ROOT,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> int:
-    circuit_dir = repo_root / "zk" / "noir" / circuit
-    if not circuit_dir.is_dir():
-        raise BuildError(f"Circuit directory does not exist: {circuit_dir}")
+    circuit_source = repo_root / "zk" / "noir" / circuit
+    if not circuit_source.is_dir():
+        raise BuildError(f"Circuit directory does not exist: {circuit_source}")
 
-    run_command(["nargo", "check"], circuit_dir, f"nargo check failed for {circuit}", runner=runner)
-    run_command(["nargo", "execute", "witness"], circuit_dir, f"witness execution failed for {circuit}", runner=runner)
-    run_command(
-        [
-            "bb",
-            "prove",
-            "--scheme",
-            toolchain.proving_scheme,
-            "--oracle_hash",
-            toolchain.oracle_hash,
-            "--bytecode_path",
-            f"./target/{circuit}.json",
-            "--witness_path",
-            "./target/witness.gz",
-            "--output_path",
-            "./target",
-            "--output_format",
-            "bytes_and_fields",
-        ],
-        circuit_dir,
-        f"bb prove failed for {circuit}",
-        runner=runner,
+    with tempfile.TemporaryDirectory(prefix="harpocrates-proof-") as work_dir:
+        circuit_dir = Path(work_dir) / circuit
+        shutil.copytree(circuit_source, circuit_dir)
+        run_command(["nargo", "check"], circuit_dir, f"nargo check failed for {circuit}", runner=runner)
+        run_command(["nargo", "execute", "witness"], circuit_dir, f"witness execution failed for {circuit}", runner=runner)
+        run_command(
+            [
+                "bb", "prove", "--scheme", toolchain.proving_scheme,
+                "--oracle_hash", toolchain.oracle_hash,
+                "--bytecode_path", f"./target/{circuit}.json",
+                "--witness_path", "./target/witness.gz",
+                "--output_path", "./target",
+                "--output_format", "bytes_and_fields",
+            ],
+            circuit_dir,
+            f"bb prove failed for {circuit}",
+            runner=runner,
+        )
+
+        # Keep only public outputs outside the private, automatically-cleaned workspace.
+        out_path = Path(output_dir) if output_dir else (
+            circuit_source / "target" / "generated"
+        )
+        out_path.mkdir(parents=True, exist_ok=True)
+        dst_proof = out_path / "proof"
+        dst_public_inputs = out_path / "public_inputs"
+        shutil.copyfile(circuit_dir / "target" / "proof", dst_proof)
+        shutil.copyfile(circuit_dir / "target" / "public_inputs", dst_public_inputs)
+        proof_bytes = dst_proof.read_bytes()
+        public_inputs_bytes = dst_public_inputs.read_bytes()
+        print(json.dumps({
+            "circuit": circuit, "proof": proof_bytes.hex(),
+            "publicInputs": public_inputs_bytes.hex(),
+            "proofBytes": len(proof_bytes), "publicInputBytes": len(public_inputs_bytes),
+            "proofPath": str(dst_proof), "publicInputsPath": str(dst_public_inputs),
+        }))
+        return EXIT_OK
+
+
+def _read_secrets_from_stdin(stdin: TextIO | None = None) -> tuple[str, str]:
+    """Read credential_secret and nullifier_secret from a JSON object on stdin.
+
+    Never echoes raw stdin content in error messages to avoid leaking secrets.
+    """
+    stream = stdin if stdin is not None else sys.stdin
+    raw = stream.read()
+    if not raw or not raw.strip():
+        raise BuildError(
+            "expected JSON object with 'credential_secret' and 'nullifier_secret' on stdin",
+            exit_code=EXIT_USAGE,
+        )
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BuildError(
+            "invalid JSON on stdin for prover secrets",
+            exit_code=EXIT_USAGE,
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise BuildError(
+            "stdin secrets payload must be a JSON object",
+            exit_code=EXIT_USAGE,
+        )
+
+    credential_secret = payload.get("credential_secret")
+    nullifier_secret = payload.get("nullifier_secret")
+    if (
+        not isinstance(credential_secret, str)
+        or not credential_secret.strip()
+        or not isinstance(nullifier_secret, str)
+        or not nullifier_secret.strip()
+    ):
+        raise BuildError(
+            "stdin secrets JSON must contain non-empty string fields 'credential_secret' and 'nullifier_secret'",
+            exit_code=EXIT_USAGE,
+        )
+    return credential_secret.strip(), nullifier_secret.strip()
+
+
+def _require_cli_secrets_opt_in(allow_cli_secrets: bool) -> None:
+    """Gate CLI-supplied secrets behind --allow-cli-secrets and emit a warning."""
+    if not allow_cli_secrets:
+        raise BuildError(
+            "passing secrets via CLI arguments is disabled by default; "
+            "pipe a JSON object on stdin or pass --allow-cli-secrets for local debugging",
+            exit_code=EXIT_USAGE,
+        )
+    signal(
+        "secrets.cli_warning",
+        detail="prover secrets supplied via CLI arguments are visible in process listings; use stdin JSON outside local debugging",
     )
-
-    out_path = Path(output_dir) if output_dir else (circuit_dir / "target" / "generated")
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    proof_file = circuit_dir / "target" / "proof"
-    public_inputs_file = circuit_dir / "target" / "public_inputs"
-
-    dst_proof = out_path / "proof"
-    dst_public_inputs = out_path / "public_inputs"
-
-    shutil.copyfile(proof_file, dst_proof)
-    shutil.copyfile(public_inputs_file, dst_public_inputs)
-
-    proof_bytes = dst_proof.read_bytes()
-    public_inputs_bytes = dst_public_inputs.read_bytes()
-
-    manifest = {
-        "circuit": circuit,
-        "proof": proof_bytes.hex(),
-        "publicInputs": public_inputs_bytes.hex(),
-        "proofBytes": len(proof_bytes),
-        "publicInputBytes": len(public_inputs_bytes),
-        "proofPath": str(dst_proof),
-        "publicInputsPath": str(dst_public_inputs),
-    }
-    print(json.dumps(manifest))
-    return EXIT_OK
 
 
 def cmd_generate(
     args: argparse.Namespace,
     repo_root: Path = REPO_ROOT,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stdin: TextIO | None = None,
 ) -> int:
     apply_umask()
     toolchain = check_toolchain(runner=runner)
@@ -983,16 +1168,36 @@ def cmd_generate(
 
     # Dissect positional args and optional flags
     pos_args: list[str] = list(args.args or [])
+    allow_cli_secrets = bool(getattr(args, "allow_cli_secrets", False))
+    secrets_stdin = bool(getattr(args, "secrets_stdin", False))
 
     if circuit == "silent_witness":
         video_hash = args.video_hash or (pos_args[0] if len(pos_args) > 0 else "")
-        credential_secret = args.credential_secret or (pos_args[1] if len(pos_args) > 1 else "")
-        nullifier_secret = args.nullifier_secret or (pos_args[2] if len(pos_args) > 2 else "")
+        cli_cred = args.credential_secret or (pos_args[1] if len(pos_args) > 1 else "")
+        cli_null = args.nullifier_secret or (pos_args[2] if len(pos_args) > 2 else "")
         output_dir = args.output_dir or (pos_args[3] if len(pos_args) > 3 else None)
+
+        if secrets_stdin and (cli_cred or cli_null):
+            raise BuildError(
+                "cannot combine --secrets-stdin with CLI secret arguments",
+                exit_code=EXIT_USAGE,
+            )
+
+        if cli_cred or cli_null:
+            _require_cli_secrets_opt_in(allow_cli_secrets)
+            credential_secret = cli_cred
+            nullifier_secret = cli_null
+        else:
+            if not video_hash:
+                raise BuildError(
+                    "usage: generate silent_witness --video-hash <video-hash-hex> [--output-dir <dir>] (secrets via stdin JSON)",
+                    exit_code=EXIT_USAGE,
+                )
+            credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
 
         if not video_hash or not credential_secret or not nullifier_secret:
             raise BuildError(
-                "usage: generate silent_witness <video-hash-hex> <credential-secret-field> <nullifier-secret-field> [output-dir]",
+                "usage: generate silent_witness <video-hash-hex> [--allow-cli-secrets <credential-secret-field> <nullifier-secret-field>] [output-dir]",
                 exit_code=EXIT_USAGE,
             )
 
@@ -1008,21 +1213,43 @@ def cmd_generate(
 
     if circuit == "silent_witness_aggregator":
         video_hashes = list(args.video_hashes or [])
-        credential_secret = args.credential_secret or ""
-        nullifier_secret = args.nullifier_secret or ""
+        cli_cred = args.credential_secret or ""
+        cli_null = args.nullifier_secret or ""
         output_dir = args.output_dir
+        credential_secret = ""
+        nullifier_secret = ""
 
-        if pos_args:
-            # Parse like generate-silent-witness-aggregator.sh
-            # Last 2 or 3 args are secrets and optional output_dir
-            if len(pos_args) >= 4:
+        if secrets_stdin and (cli_cred or cli_null):
+            raise BuildError(
+                "cannot combine --secrets-stdin with CLI secret arguments",
+                exit_code=EXIT_USAGE,
+            )
+
+        if secrets_stdin:
+            if pos_args and not video_hashes:
+                video_hashes = list(pos_args)
+            credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
+        elif cli_cred or cli_null:
+            _require_cli_secrets_opt_in(allow_cli_secrets)
+            if pos_args and not video_hashes:
+                video_hashes = list(pos_args)
+            credential_secret = cli_cred
+            nullifier_secret = cli_null
+        elif pos_args:
+            all_hex_hashes = all(bool(re.match(r"^[0-9a-fA-F]{64}$", item)) for item in pos_args)
+            if all_hex_hashes:
+                video_hashes = list(pos_args)
+                credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
+            elif len(pos_args) >= 3:
                 second_last = pos_args[-2]
                 last_arg = pos_args[-1]
                 if second_last.isdigit() and last_arg.isdigit():
+                    _require_cli_secrets_opt_in(allow_cli_secrets)
                     credential_secret = second_last
                     nullifier_secret = last_arg
                     video_hashes = pos_args[:-2]
-                elif second_last.isdigit():
+                elif len(pos_args) >= 4 and second_last.isdigit():
+                    _require_cli_secrets_opt_in(allow_cli_secrets)
                     credential_secret = pos_args[-3]
                     nullifier_secret = second_last
                     output_dir = last_arg
@@ -1043,10 +1270,12 @@ def cmd_generate(
                     "version": 1,
                     "type": "error",
                     "reasonCode": "malformed",
-                    "detail": "usage: generate silent_witness_aggregator <hash0> [<hash1>...] <cred_secret> <null_secret> [output-dir]",
+                    "detail": "usage: generate silent_witness_aggregator --video-hashes <hash0> [<hash1>...] (secrets via stdin JSON)",
                 }
                 print(json.dumps(err))
                 return EXIT_OK
+        else:
+            credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
 
         if not video_hashes or not credential_secret or not nullifier_secret:
             err = {
@@ -1106,6 +1335,22 @@ def create_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--clean", action="store_true", default=True, help="Clean target before build")
     p_build.add_argument("--manifest", default=None, help="Path to manifest file")
     p_build.add_argument("--lock", default=None, help="Path to toolchain lock file")
+    p_build.add_argument(
+        "--report",
+        default=None,
+        help="Write two-build reproducibility comparison report to this path",
+    )
+    p_build.add_argument(
+        "--report-format",
+        choices=("json", "markdown"),
+        default="json",
+        help="Format for --report output (default: json)",
+    )
+    p_build.add_argument(
+        "--allow-metadata-drift",
+        action="store_true",
+        help="Allow nondeterministic metadata-only drift when canonical digests match",
+    )
 
     # --- generate ---
     p_gen = subparsers.add_parser("generate", help="Generate proof and public inputs for a circuit")
@@ -1113,8 +1358,18 @@ def create_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("args", nargs="*", help="Positional arguments for generation")
     p_gen.add_argument("--video-hash", default=None, help="Video hash (32-byte hex string)")
     p_gen.add_argument("--video-hashes", nargs="+", default=None, help="List of video hashes")
-    p_gen.add_argument("--credential-secret", default=None, help="Credential secret field decimal")
-    p_gen.add_argument("--nullifier-secret", default=None, help="Nullifier secret field decimal")
+    p_gen.add_argument("--credential-secret", default=None, help="Credential secret field decimal (requires --allow-cli-secrets)")
+    p_gen.add_argument("--nullifier-secret", default=None, help="Nullifier secret field decimal (requires --allow-cli-secrets)")
+    p_gen.add_argument(
+        "--secrets-stdin",
+        action="store_true",
+        help="Read credential_secret and nullifier_secret as a JSON object from standard input",
+    )
+    p_gen.add_argument(
+        "--allow-cli-secrets",
+        action="store_true",
+        help="Allow passing secrets via CLI arguments for local debugging (emits a warning)",
+    )
     p_gen.add_argument("--output-dir", default=None, help="Output directory for generated artifacts")
     p_gen.add_argument("--verifier-scope", default="0", help="Verifier scope (optional)")
     p_gen.add_argument("--epoch", type=int, default=0, help="Epoch (optional)")

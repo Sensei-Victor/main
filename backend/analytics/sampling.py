@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -51,6 +52,8 @@ def deterministic_sample_decision(
     rate: float,
     bucket_max: int = 1_000_000,
 ) -> Tuple[bool, int]:
+    if not math.isfinite(rate):
+        raise ValueError(f"rate must be finite, got {rate}")
     if rate < 0.0:
         rate = 0.0
     if rate > 1.0:
@@ -80,11 +83,19 @@ class Sampler:
         allowlist_overrides: Optional[Dict[str, float]] = None,
         bucket_max: int = 1_000_000,
     ) -> None:
-        if not (0.0 <= default_rate <= 1.0):
-            raise ValueError(f"default_rate must be in [0,1], got {default_rate}")
+        if not math.isfinite(default_rate) or not (0.0 <= default_rate <= 1.0):
+            raise ValueError(f"default_rate must be finite and in [0,1], got {default_rate}")
+        validated_overrides: Dict[str, float] = {}
+        if allowlist_overrides is not None:
+            for event_key, override_rate in allowlist_overrides.items():
+                if not math.isfinite(override_rate) or not (0.0 <= override_rate <= 1.0):
+                    raise ValueError(
+                        f"allowlist_overrides['{event_key}'] must be finite and in [0,1], got {override_rate}"
+                    )
+                validated_overrides[event_key] = override_rate
         self.enabled = enabled
         self.default_rate = default_rate
-        self.allowlist_overrides = dict(allowlist_overrides) if allowlist_overrides is not None else {}
+        self.allowlist_overrides = validated_overrides
         self.bucket_max = bucket_max
 
     def decide(

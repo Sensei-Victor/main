@@ -113,6 +113,114 @@ class TestValidateDeploymentContainers(unittest.TestCase):
         errors = vdc.validate_compose_file(path)
         self.assertTrue(any("compose must not override user to root / 0" in e for e in errors))
 
+    def test_compose_missing_cap_drop_all_rejected(self):
+        for cap_block in ("", "    cap_drop:\n      - NET_RAW\n"):
+            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+                f.write(
+                    "services:\n"
+                    "  app:\n"
+                    "    image: test:latest\n"
+                    "    security_opt:\n"
+                    "      - no-new-privileges:true\n"
+                    f"{cap_block}"
+                    "    read_only: true\n"
+                    "    tmpfs:\n"
+                    "      - /tmp\n"
+                )
+                path = Path(f.name)
+            self.addCleanup(path.unlink)
+            errors = vdc.validate_compose_file(path)
+            self.assertTrue(
+                any("missing 'cap_drop: [ALL]'" in e for e in errors),
+                f"Expected cap_drop error, got: {errors}",
+            )
+
+    def test_compose_missing_read_only_true_rejected(self):
+        for ro_line in ("", "    read_only: false\n"):
+            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+                f.write(
+                    "services:\n"
+                    "  app:\n"
+                    "    image: test:latest\n"
+                    "    security_opt:\n"
+                    "      - no-new-privileges:true\n"
+                    "    cap_drop: [ALL]\n"
+                    f"{ro_line}"
+                    "    tmpfs:\n"
+                    "      - /tmp\n"
+                )
+                path = Path(f.name)
+            self.addCleanup(path.unlink)
+            errors = vdc.validate_compose_file(path)
+            self.assertTrue(
+                any("missing 'read_only: true'" in e for e in errors),
+                f"Expected read_only error, got: {errors}",
+            )
+
+    def test_compose_missing_explicit_writable_mount_rejected(self):
+        for mount_block in ("", "    volumes:\n      - ./cfg:/etc/app:ro\n"):
+            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+                f.write(
+                    "services:\n"
+                    "  app:\n"
+                    "    image: test:latest\n"
+                    "    security_opt:\n"
+                    "      - no-new-privileges:true\n"
+                    "    cap_drop: [ALL]\n"
+                    "    read_only: true\n"
+                    f"{mount_block}"
+                )
+                path = Path(f.name)
+            self.addCleanup(path.unlink)
+            errors = vdc.validate_compose_file(path)
+            self.assertTrue(
+                any("missing explicit writable mount" in e for e in errors),
+                f"Expected writable mount error, got: {errors}",
+            )
+
+    def test_compose_hardened_inline_and_writable_volume_accepted(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(
+                "services:\n"
+                "  app:\n"
+                "    image: test:latest\n"
+                "    security_opt:\n"
+                "      - no-new-privileges:true\n"
+                "    cap_drop: [ALL]\n"
+                "    read_only: true\n"
+                "    volumes:\n"
+                "      - app_data:/var/lib/app\n"
+            )
+            path = Path(f.name)
+        self.addCleanup(path.unlink)
+        errors = vdc.validate_compose_file(path)
+        self.assertEqual(errors, [], f"Expected hardened compose to pass, got: {errors}")
+
+    def test_compose_per_service_enforcement_catches_second_service(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write(
+                "services:\n"
+                "  backend:\n"
+                "    image: backend:latest\n"
+                "    security_opt:\n"
+                "      - no-new-privileges:true\n"
+                "    cap_drop:\n"
+                "      - ALL\n"
+                "    read_only: true\n"
+                "    tmpfs:\n"
+                "      - /tmp\n"
+                "  worker:\n"
+                "    image: worker:latest\n"
+                "    security_opt:\n"
+                "      - no-new-privileges:true\n"
+            )
+            path = Path(f.name)
+        self.addCleanup(path.unlink)
+        errors = vdc.validate_compose_file(path)
+        self.assertTrue(any("service 'worker' missing 'cap_drop: [ALL]'" in e for e in errors))
+        self.assertTrue(any("service 'worker' missing 'read_only: true'" in e for e in errors))
+        self.assertTrue(any("service 'worker' missing explicit writable mount" in e for e in errors))
+
     def test_cli_check_flag(self):
         exit_code = vdc.main(["--check"])
         self.assertEqual(exit_code, 0)

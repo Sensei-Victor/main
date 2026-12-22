@@ -9,7 +9,8 @@ scheme is introduced.
 | Legacy unscoped key | `REGISTER_API_KEY` | any `sourceAddress` (unchanged) |
 | Owner-scoped key | `REGISTER_SCOPED_KEYS` | only proofs whose `sourceAddress` is its owner |
 
-`REGISTER_SCOPED_KEYS` is `<G-address>:<sha256-hex>` entries, comma separated.
+`REGISTER_SCOPED_KEYS` is `<G-address>:<sha256-hex>[:<iso8601-not-after>]` entries, comma separated.
+The optional third field sets a per-entry UTC not-after timestamp (ISO-8601 with timezone, e.g. `2026-12-31T23:59:59Z`) so individual owner keys can be retired without rotating the rest.
 Only the SHA-256 **digest** of each token is configured, so a leaked
 environment does not yield a usable credential. `REGISTER_API_KEY_EXPIRES`
 expires every registration credential. With nothing configured the endpoint is

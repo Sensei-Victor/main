@@ -141,17 +141,27 @@ def test_retention_dry_run_counts_without_deleting(mock_count, mock_purge, capsy
     assert code == manage.EXIT_OK
     assert payload["dry_run"] is True
     assert payload["expired"] == 7
+    assert "upload_sessions" in payload
+    assert "expired" in payload["upload_sessions"]
+    assert "reclaimable_bytes" in payload["upload_sessions"]
     mock_purge.assert_not_called()
 
 
+@patch("streaming_upload.purge_expired_upload_sessions", return_value=(2, 1024, 1))
 @patch("db.purge_expired_events")
-def test_retention_run_purges_until_short_batch(mock_purge, capsys):
+def test_retention_run_purges_until_short_batch(mock_purge, mock_session_purge, capsys):
     mock_purge.side_effect = [[{"id": 1}, {"id": 2}], [{"id": 3}]]
-    code, payload = run_json(capsys, "retention", "--run", "--batch-size", "2")
+    code, payload = run_json(capsys, "retention", "--run", "--batch-size", "2", "--session-limit", "50")
     assert code == manage.EXIT_OK
     assert payload["deleted"] == 3
     assert payload["batches"] == 2
+    assert payload["upload_sessions"] == {
+        "deleted": 2,
+        "reclaimed_bytes": 1024,
+        "active_skipped": 1,
+    }
     assert all(c.kwargs == {"batch_size": 2} for c in mock_purge.call_args_list)
+    mock_session_purge.assert_called_once_with(limit=50)
 
 
 def test_retention_requires_a_mode(capsys):
@@ -181,6 +191,103 @@ def test_reconcile_passes_limit(capsys):
 def test_reconcile_rejects_non_positive_limit(capsys):
     with pytest.raises(SystemExit) as exc:
         manage.main(["reconcile", "--limit", "0"])
+    assert exc.value.code == manage.EXIT_USAGE
+
+
+# --- webhook dead-letter ---------------------------------------------------
+
+
+@patch("webhook.list_dead_lettered_deliveries")
+def test_webhook_dead_letter_lists_sanitized_rows(mock_list, capsys):
+    mock_list.return_value = [
+        {
+            "delivery_id": 7,
+            "subscription_id": 2,
+            "event_id": 9,
+            "attempts": 6,
+            "last_status_code": 503,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-02T00:00:00+00:00",
+        },
+    ]
+    code, payload = run_json(capsys, "webhook-dead-letter", "--limit", "10")
+    assert code == manage.EXIT_OK
+    assert payload["action"] == "list"
+    assert payload["count"] == 1
+    assert payload["deliveries"][0]["delivery_id"] == 7
+    assert payload["deliveries"][0]["attempts"] == 6
+    assert payload["deliveries"][0]["last_status_code"] == 503
+    mock_list.assert_called_once_with(limit=10)
+
+
+@patch("webhook.list_dead_lettered_deliveries", return_value=[])
+def test_webhook_dead_letter_empty_list_exits_zero(mock_list, capsys):
+    code, payload = run_json(capsys, "webhook-dead-letter")
+    assert code == manage.EXIT_OK
+    assert payload["count"] == 0
+    assert payload["deliveries"] == []
+    mock_list.assert_called_once_with(limit=100)
+
+
+@patch("webhook.requeue_dead_lettered_deliveries")
+def test_webhook_dead_letter_requeues_selected_ids(mock_requeue, capsys):
+    mock_requeue.return_value = {
+        "requested": [7, 8],
+        "requeued": [7, 8],
+        "skipped": [],
+        "dry_run": False,
+    }
+    code, payload = run_json(capsys, "webhook-dead-letter", "--requeue", "7", "8")
+    assert code == manage.EXIT_OK
+    assert payload["action"] == "requeue"
+    assert payload["requeued"] == [7, 8]
+    mock_requeue.assert_called_once_with([7, 8], dry_run=False)
+
+
+@patch("webhook.requeue_dead_lettered_deliveries")
+def test_webhook_dead_letter_dry_run_reports_without_writing(mock_requeue, capsys):
+    mock_requeue.return_value = {
+        "requested": [7],
+        "requeued": [7],
+        "skipped": [],
+        "dry_run": True,
+    }
+    code, payload = run_json(
+        capsys, "webhook-dead-letter", "--requeue", "7", "--dry-run"
+    )
+    assert code == manage.EXIT_OK
+    assert payload["dry_run"] is True
+    mock_requeue.assert_called_once_with([7], dry_run=True)
+
+
+@patch("webhook.requeue_dead_lettered_deliveries")
+def test_webhook_dead_letter_requeues_reports_skipped_ids(mock_requeue, capsys):
+    mock_requeue.return_value = {
+        "requested": [7, 8],
+        "requeued": [7],
+        "skipped": [8],
+        "dry_run": False,
+    }
+    code, payload = run_json(capsys, "webhook-dead-letter", "--requeue", "7", "8")
+    assert code == manage.EXIT_OK
+    assert payload["skipped"] == [8]
+
+
+@patch("webhook.requeue_dead_lettered_deliveries")
+def test_webhook_dead_letter_rejects_oversized_requeue(mock_requeue, capsys):
+    with patch("webhook.DEAD_LETTER_REQUEUE_MAX_BATCH", 2):
+        code, payload = run_json(
+            capsys, "webhook-dead-letter", "--requeue", "1", "2", "3"
+        )
+
+    assert code == manage.EXIT_USAGE
+    assert payload["ok"] is False
+    mock_requeue.assert_not_called()
+
+
+def test_webhook_dead_letter_rejects_non_positive_limit(capsys):
+    with pytest.raises(SystemExit) as exc:
+        manage.main(["webhook-dead-letter", "--limit", "0"])
     assert exc.value.code == manage.EXIT_USAGE
 
 

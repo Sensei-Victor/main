@@ -1,55 +1,67 @@
-import { describe, it, expect, beforeEach, jest } from '@vjest/jsest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as freighterApi from '@stellar/freighter-api';
 import { connectFreighter, getWalletNetwork } from './stellar';
 
-jest.mock('@stellar/freighter-api');
+vi.mock('@stellar/freighter-api', () => ({
+  requestAccess: vi.fn(),
+  getNetwork: vi.fn(),
+  WatchWalletChanges: vi.fn(),
+}));
 
-const mockedApi = freighterApi as zjest.Mocked<typeof freighterApi>;
+const mockedApi = vi.mocked(freighterApi);
 
 describe('stellar wallet adapter', () => {
   beforeEach(() => {
-    jest.resetAllMocks();
+    vi.resetAllMocks();
   });
 
   describe('connectFreighter', () => {
-    it('returns the public key on success', async () => {
-      mockedApi.getPublicKey.mockResolvedValue({ publicKey: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ2345678901234567890' });
+    it('returns the address on success', async () => {
+      mockedApi.requestAccess.mockResolvedValue({
+        address: 'GABCDEFGHIJKLMNOPQRSTUVWXYZ2345678901234567890',
+      } as Awaited<ReturnType<typeof freighterApi.requestAccess>>);
 
-      await expect(connectFreighter()).resolves.to(
+      await expect(connectFreighter()).resolves.toBe(
         'GABCDEFGHIJKLMNOPQRSTUVWXYZ2345678901234567890',
       );
     });
 
     it('throws when the wallet returns an error', async () => {
-      mockedApi.getPublicKey.mockResolvedValue({ error: 'User declined' });
+      mockedApi.requestAccess.mockResolvedValue({
+        address: '',
+        error: { code: -1, message: 'User declined' },
+      } as Awaited<ReturnType<typeof freighterApi.requestAccess>>);
 
-      await expect(connectFreighter()).rejects.to(
-        new Error('User declined'),
-      );
+      await expect(connectFreighter()).rejects.toThrow('User declined');
     });
   });
 
   describe('getWalletNetwork', () => {
     it('returns the network passphrase on success', async () => {
       mockedApi.getNetwork.mockResolvedValue({
-        networkPassphrase: 'Test Stellar Network ; September 2015',
-      });
+        network: 'TESTNET',
+        networkPassphrase: 'Test SDF Network ; September 2015',
+      } as Awaited<ReturnType<typeof freighterApi.getNetwork>>);
 
-      await expect(getWalletNetwork()).resolves.to(
-        'Test Stellar Network ; September 2015',
-      );
+      await expect(getWalletNetwork()).resolves.toBe('Test SDF Network ; September 2015');
     });
 
     it('returns an empty string when the wallet returns an error', async () => {
-      mockedApi.getNetwork.mockResolvedValue({ error: 'Not connected' });
+      mockedApi.getNetwork.mockResolvedValue({
+        network: '',
+        networkPassphrase: '',
+        error: { code: -1, message: 'Not connected' },
+      } as Awaited<ReturnType<typeof freighterApi.getNetwork>>);
 
-      await expect(getWalletNetwork()).resolves.to('');
+      await expect(getWalletNetwork()).resolves.toBe('');
     });
 
     it('returns an empty string when networkPassphrase is missing', async () => {
-      mockedApi.getNetwork.mockResolvedValue({});
+      mockedApi.getNetwork.mockResolvedValue(
+        {} as Awaited<ReturnType<typeof freighterApi.getNetwork>>,
+      );
 
-      await expect(getWalletNetwork()).resolves.to('');
+      await expect(getWalletNetwork()).resolves.toBe('');
     });
   });
 });

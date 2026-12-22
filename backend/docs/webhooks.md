@@ -212,32 +212,64 @@ header:    t=1700000000,v1=279de12b5d5c5157d75c884b6cad8caef222af865638c922969ed
 
 ## Delivery, retries, and backoff
 
-Only a `2xx` response counts as success. Any non-`2xx` status, connection error,
-timeout, or oversized response is a failed attempt. The dispatcher's default
-timeouts are 5 seconds to connect and 10 seconds per read, and it reads at most
-64 KiB of the response body. Return a response promptly and keep the body
-small.
+Only a `2xx` response counts as success. Any non-`2xx` status, redirect
+(`3xx`), blocked destination, connection error, timeout, or oversized response
+is a failed attempt. The dispatcher's default timeouts are 5 seconds to connect
+and 10 seconds per read, and it reads at most 64 KiB of the response body.
+Return a response promptly and keep the body small.
+
+### Destination restrictions and redirects
+
+To protect internal infrastructure and prevent SSRF:
+
+- Only `http` and `https` subscription URLs are permitted; other schemes fail
+  with the stable reason `disallowed_scheme` (or `invalid_destination` for
+  malformed hosts/ports).
+- Before opening a connection, and again at connect time, the dispatcher
+  resolves the destination host and refuses any target that resolves to a
+  loopback, private, link-local, multicast, unspecified, reserved, or
+  non-global address (including IPv4-mapped IPv6 addresses). The TCP socket
+  connects directly to the validated IP (preserving the `Host` header and TLS
+  SNI/certificate verification) so DNS rebinding cannot redirect a delivery to
+  a private address. Blocked targets fail with the stable reason
+  `private_network_blocked` and leave `last_response_code` empty.
+- HTTP redirects (`3xx`) are never followed. A redirect response is treated as
+  a failed delivery, records the received `3xx` status code and the stable
+  reason `redirect_blocked`, and never logs the subscription URL or the
+  `Location` target. Configure subscriptions with their final endpoint URL.
 
 Deliveries are leased before dispatch so multiple workers do not send the same
 row concurrently:
 
 - up to 10 ready deliveries are leased at a time;
-- a lease lasts 30 seconds;
-- the worker polls every 2 seconds;
+- each lease stores a unique `lease_token` and is sized to cover a sequential
+  batch (`batch_size * (connect_timeout + read_timeout) + 15s` buffer, or 165
+  seconds with the default settings);
+- status updates are fenced by `lease_token`, so if a lease expires and another
+  worker acquires the delivery, the late worker's update is ignored instead of
+  overwriting the newer attempt;
+- the worker polls every 2 seconds and waits on a `threading.Event` between
+  polls, so `stop()` wakes the wait and returns the worker promptly instead of
+  sleeping out the poll interval;
+- dispatcher loop failures are logged with the exception type and the
+  redacted message from `sanitize_exception`, so raw exception text, paths and
+  secret-shaped values do not reach logs;
 - if a worker dies before updating a delivery, the lease expires and the
   delivery becomes eligible again.
 
 The backend allows **five retries after the initial attempt**, for six HTTP
-attempts total. There is no jitter. Each failure below uses the delay that
-follows it:
+attempts total. Each retry delay applies bounded symmetric jitter of **±20%**
+(`RETRY_JITTER_FRACTION = 0.2`) around the base schedule below so receivers
+that fail together do not retry in lockstep, while capping the final delay at
+the 86,400-second maximum:
 
 | Attempt | `retry_count` during attempt | If the attempt fails |
 | --- | --- | --- |
-| Initial | 0 | `failed`; next attempt after 10 seconds |
-| Retry 1 | 1 | next attempt after 60 seconds |
-| Retry 2 | 2 | next attempt after 300 seconds (5 minutes) |
-| Retry 3 | 3 | next attempt after 3,600 seconds (1 hour) |
-| Retry 4 | 4 | next attempt after 86,400 seconds (24 hours) |
+| Initial | 0 | `failed`; next attempt after 10 seconds (±20%, 8–12s) |
+| Retry 1 | 1 | next attempt after 60 seconds (±20%, 48–72s) |
+| Retry 2 | 2 | next attempt after 300 seconds (5 minutes, ±20%) |
+| Retry 3 | 3 | next attempt after 3,600 seconds (1 hour, ±20%) |
+| Retry 4 | 4 | next attempt after 86,400 seconds (24 hours, −20% to +0%, capped at 86,400s) |
 | Retry 5 | 5 | `dead_letter`; no further attempts |
 
 A successful attempt is marked `success` and stops retrying. A delivery that
@@ -245,3 +277,19 @@ exhausts the schedule is marked `dead_letter` and is not selected again. The
 last HTTP response code is recorded when one was received; transport failures
 may leave it empty. Every retry reuses the same payload but gets a new
 timestamp and signature.
+
+Dead-lettered deliveries are not retried automatically. Operators can inspect
+and requeue them with the maintenance CLI:
+
+```bash
+python manage.py webhook-dead-letter                       # list (no payloads/URLs)
+python manage.py webhook-dead-letter --requeue 42 43       # move back to pending
+python manage.py webhook-dead-letter --requeue 42 43 --dry-run
+```
+
+Requeuing resets `retry_count` to `0` and `next_retry_at` to now, clears any
+lease, and restores the full six-attempt schedule. Ids that are no longer in
+`dead_letter` are reported as skipped rather than requeued. Listing exposes
+only delivery/subscription/event ids, `attempts` (`retry_count + 1`), the last
+response code, and timestamps; payloads, subscription secrets and URLs are
+never printed.

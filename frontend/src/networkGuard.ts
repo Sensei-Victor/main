@@ -9,7 +9,8 @@
  *
  * Privacy notes:
  *   - Error messages include only the public network name (Testnet, Mainnet,
- *     etc.), never wallet addresses, private keys, or any witness material.
+ *     etc.) or a labelled, bounded custom-network preview for unrecognised
+ *     passphrases — never wallet addresses, private keys, or any witness material.
  *   - `assertNetworkMatch` throws only a stable, non-identifying string so
  *     callers can safely surface it to the user or log it.
  */
@@ -23,9 +24,48 @@ const KNOWN_PASSPHRASES: Record<string, string> = {
   'Standalone Network ; February 2017': 'Standalone',
 }
 
-/** Human-readable name for a network passphrase, falling back to the raw value. */
+/** Maximum number of characters included in an unrecognised passphrase preview. */
+export const MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH = 48
+
+function normalizePassphrasePreview(passphrase: string): string {
+  let sanitized = ''
+  for (let i = 0; i < passphrase.length; i += 1) {
+    const code = passphrase.charCodeAt(i)
+    sanitized += code <= 0x1f || code === 0x7f ? ' ' : passphrase[i]
+  }
+  return sanitized.replace(/\s+/g, ' ').trim()
+}
+
+function formatCustomNetworkLabel(passphrase: string): string {
+  const normalized = normalizePassphrasePreview(passphrase)
+  if (!normalized) {
+    return 'Custom network'
+  }
+
+  const preview =
+    normalized.length > MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH
+      ? `${normalized.slice(0, MAX_CUSTOM_PASSPHRASE_PREVIEW_LENGTH - 1).trimEnd()}…`
+      : normalized
+
+  return `Custom network ("${preview}")`
+}
+
+/**
+ * Human-readable name for a network passphrase.
+ *
+ * Known Stellar networks map to their short names (e.g. "Testnet", "Mainnet").
+ * Unrecognised passphrases are rendered as a labelled custom network with a
+ * single-line, bounded preview so wallet-supplied strings cannot overflow or
+ * spoof user-facing mismatch messages.
+ */
 export function networkName(passphrase: string): string {
-  return KNOWN_PASSPHRASES[passphrase] ?? passphrase
+  const trimmed = passphrase.trim()
+  return KNOWN_PASSPHRASES[trimmed] ?? formatCustomNetworkLabel(trimmed)
+}
+
+/** Return true when `passphrase` is a recognized Stellar network passphrase. */
+export function isKnownNetworkPassphrase(passphrase: string): boolean {
+  return Object.prototype.hasOwnProperty.call(KNOWN_PASSPHRASES, passphrase)
 }
 
 export type NetworkCheckResult =

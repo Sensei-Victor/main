@@ -503,5 +503,59 @@ class PrivacyAndConfigTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 load_config()
 
+    def test_parse_scoped_keys_with_optional_expiry(self) -> None:
+        raw = (
+            f"{OWNER_A}:{hexdigest(TOKEN_A)},"
+            f"{OWNER_B}:{hexdigest(TOKEN_B)}:2099-12-31T23:59:59+02:00"
+        )
+        parsed = parse_scoped_keys(raw)
+        self.assertEqual(len(parsed), 2)
+        self.assertIsNone(parsed[0].expires_at)
+        self.assertEqual(
+            parsed[1].expires_at,
+            datetime(2099, 12, 31, 21, 59, 59, tzinfo=timezone.utc),
+        )
+
+        principal_a = authenticate(TOKEN_A, legacy_key=None, scoped_keys=parsed)
+        self.assertEqual(principal_a, RegistrationPrincipal(owner=OWNER_A, expires_at=None))
+        principal_b = authenticate(TOKEN_B, legacy_key=None, scoped_keys=parsed)
+        self.assertEqual(
+            principal_b,
+            RegistrationPrincipal(
+                owner=OWNER_B,
+                expires_at=datetime(2099, 12, 31, 21, 59, 59, tzinfo=timezone.utc),
+            ),
+        )
+
+    def test_parse_scoped_keys_malformed_expiry_fails_closed_with_position_only(self) -> None:
+        bad_values = ["", "not-a-timestamp", "2099-01-01T00:00:00"]
+        for bad in bad_values:
+            raw = f"{OWNER_A}:{hexdigest(TOKEN_A)},{OWNER_B}:{hexdigest(TOKEN_B)}:{bad}"
+            with self.subTest(bad=bad):
+                with self.assertRaises(RuntimeError) as caught:
+                    parse_scoped_keys(raw)
+                msg = str(caught.exception)
+                self.assertIn("entry 2", msg)
+                self.assertNotIn(OWNER_B, msg)
+                self.assertNotIn(hexdigest(TOKEN_B), msg)
+                if bad:
+                    self.assertNotIn(bad, msg)
+
+    def test_per_entry_expiry_rejects_expired_key_and_keeps_other_keys_active(self) -> None:
+        scoped = (
+            f"{OWNER_A}:{hexdigest(TOKEN_A)}:2000-01-01T00:00:00Z,"
+            f"{OWNER_B}:{hexdigest(TOKEN_B)}:2099-12-31T23:59:59Z"
+        )
+        with client_with(REGISTER_SCOPED_KEYS=scoped) as client, UpsertStub() as upsert:
+            with self.assertLogs("harpocrates.requests", level=logging.WARNING) as logs:
+                expired_resp = post(client, payload(sourceAddress=OWNER_A), token=TOKEN_A)
+            self.assertEqual(expired_resp.status_code, 401)
+            self.assertEqual(expired_resp.get_json(), {"error": "API key has expired"})
+            self.assertTrue(any('"reason":"expired"' in line for line in logs.output))
+
+            active_resp = post(client, payload(sourceAddress=OWNER_B), token=TOKEN_B)
+            self.assertEqual(active_resp.status_code, 201)
+            self.assertEqual(upsert.calls, 1)
+
 if __name__ == "__main__":
     unittest.main()

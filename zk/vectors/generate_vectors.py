@@ -1012,6 +1012,20 @@ def _increment_hex(value: str) -> str:
     return format(int(value, 16) + 1, "064x")
 
 
+# Fixture provenance (#1573): generator identity and statement schema, checked
+# by zk/tools/fixture_provenance.py.
+GENERATOR_NAME = "harpocrates-vectors"
+GENERATOR_VERSION = 1
+
+
+def _provenance(statement_schema: str) -> dict[str, object]:
+    return {
+        "generator": GENERATOR_NAME,
+        "generator_version": GENERATOR_VERSION,
+        "statement_schema": statement_schema,
+    }
+
+
 def build_document() -> dict[str, object]:
     return {
         "format": "harpocrates.verifier-conformance",
@@ -1057,6 +1071,7 @@ def build_document() -> dict[str, object]:
             "malformed_hex",
         ],
         "cases": build_cases(),
+        "provenance": _provenance("silent_witness/v1"),
     }
 
 
@@ -1110,6 +1125,7 @@ def build_document_v2() -> dict[str, object]:
             "version_mismatch",
         ],
         "cases": build_cases_v2(),
+        "provenance": _provenance("silent_witness/v2"),
     }
 
 

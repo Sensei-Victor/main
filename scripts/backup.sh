@@ -7,6 +7,10 @@
 #
 # Usage:
 #   ./scripts/backup.sh [--output-dir <path>] [--retention-days <N>]
+#                       (--gpg-recipient <id> | --encryption-key-file <path>)
+#
+# Encryption material is required. The script exits non-zero before anything
+# is archived when neither a GPG recipient nor a symmetric key is configured.
 #
 set -euo pipefail
 
@@ -18,6 +22,7 @@ BACKUP_DIR="${OUTPUT_DIR:-${BACKUP_OUTPUT_DIR:-$PROJECT_ROOT/tmp/backups}}"
 RETENTION_DAYS="${RETENTION_DAYS:-90}"
 GPG_RECIPIENT="${GPG_RECIPIENT:-}"
 ENCRYPTION_KEY="${BACKUP_ENCRYPTION_KEY:-}"
+ENCRYPTION_KEY_FILE="${BACKUP_ENCRYPTION_KEY_FILE:-}"
 TIMESTAMP=$(date -u +"%Y%m%dT%H%M%SZ")
 BACKUP_NAME="harpocrates-backup-${TIMESTAMP}"
 BACKUP_PATH="${BACKUP_DIR}/${BACKUP_NAME}"
@@ -52,6 +57,72 @@ cleanup() {
   if [ -d "$BACKUP_PATH" ] && [ "${1:-}" = "error" ]; then
     log_warn "Cleaning up incomplete backup: $BACKUP_PATH"
     rm -rf "$BACKUP_PATH"
+  fi
+}
+
+validate_retention_days() {
+  local value="${1:-}"
+  if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "Invalid retention days: '${value}'. Must be a positive integer."
+    return 1
+  fi
+}
+
+apply_retention_policy() {
+  local backup_dir="${1-$BACKUP_DIR}"
+  local retention_days="${2-$RETENTION_DAYS}"
+
+  validate_retention_days "$retention_days" || return 1
+
+  log_info "Applying retention policy: ${retention_days} days"
+
+  if [ ! -d "$backup_dir" ]; then
+    return 0
+  fi
+
+  # Identify the newest encrypted backup so it is never deleted regardless of age
+  local newest_backup=""
+  local candidate
+  while IFS= read -r -d '' candidate; do
+    if [ -z "$newest_backup" ] || [ "$candidate" -nt "$newest_backup" ]; then
+      newest_backup="$candidate"
+    fi
+  done < <(find "$backup_dir" -name "*.gpg" -type f -print0 2>/dev/null || true)
+
+  local expired
+  while IFS= read -r -d '' expired; do
+    if [ -n "$newest_backup" ] && [ "$expired" = "$newest_backup" ]; then
+      log_info "Keeping newest backup despite age: $newest_backup"
+      continue
+    fi
+    rm -f "$expired"
+  done < <(find "$backup_dir" -name "*.gpg" -type f -mtime "+${retention_days}" -print0 2>/dev/null || true)
+}
+
+# Fail closed: refuse to start unless exactly one usable source of encryption
+# material is configured. Runs before any file is copied or archived so a
+# misconfigured run leaves nothing behind and never prints key material.
+check_encryption_material() {
+  if [ -n "$ENCRYPTION_KEY" ] && [ -n "$ENCRYPTION_KEY_FILE" ]; then
+    log_error "Both BACKUP_ENCRYPTION_KEY and an encryption key file are set; configure only one."
+    return 1
+  fi
+
+  if [ -n "$ENCRYPTION_KEY_FILE" ]; then
+    if [ ! -f "$ENCRYPTION_KEY_FILE" ] || [ ! -r "$ENCRYPTION_KEY_FILE" ]; then
+      log_error "Encryption key file is missing or not readable: $ENCRYPTION_KEY_FILE"
+      return 1
+    fi
+    if [ ! -s "$ENCRYPTION_KEY_FILE" ]; then
+      log_error "Encryption key file is empty: $ENCRYPTION_KEY_FILE"
+      return 1
+    fi
+  fi
+
+  if [ -z "$GPG_RECIPIENT" ] && [ -z "$ENCRYPTION_KEY" ] && [ -z "$ENCRYPTION_KEY_FILE" ]; then
+    log_error "No encryption material configured. Refusing to create an unencrypted or unrecoverable backup."
+    log_error "Set --gpg-recipient / GPG_RECIPIENT, or --encryption-key-file / BACKUP_ENCRYPTION_KEY_FILE."
+    return 1
   fi
 }
 
@@ -144,6 +215,8 @@ collect_backup_items() {
 
 # ---- Main Backup Logic ----
 perform_backup() {
+  check_encryption_material || return 1
+
   log_info "Starting encrypted backup: $BACKUP_NAME"
   log_info "Output directory: $BACKUP_DIR"
 
@@ -255,27 +328,32 @@ EOF
       --output "$encrypted" \
       --encrypt "$archive"
     log_info "  Encrypted with GPG recipient: $GPG_RECIPIENT"
+  elif [ -n "$ENCRYPTION_KEY_FILE" ]; then
+    # Symmetric encryption; gpg reads the passphrase from the file itself so
+    # the key never appears in argv or the environment of child processes.
+    gpg --batch --yes \
+      --pinentry-mode loopback \
+      --passphrase-file "$ENCRYPTION_KEY_FILE" \
+      --symmetric --cipher-algo AES256 \
+      --output "$encrypted" \
+      "$archive"
+    log_info "  Encrypted with symmetric key from file (AES256)"
   elif [ -n "$ENCRYPTION_KEY" ]; then
-    # Symmetric encryption with provided key
-    echo "$ENCRYPTION_KEY" | gpg --batch --yes \
+    # Symmetric encryption with a key from the environment, passed to gpg on
+    # stdin (printf is a shell builtin, so the key is not visible in ps).
+    printf '%s\n' "$ENCRYPTION_KEY" | gpg --batch --yes \
+      --pinentry-mode loopback \
       --passphrase-fd 0 \
       --symmetric --cipher-algo AES256 \
       --output "$encrypted" \
       "$archive"
     log_info "  Encrypted with symmetric key (AES256)"
   else
-    # Generate a random key and encrypt
-    local random_key
-    random_key=$(openssl rand -base64 32)
-    echo "$random_key" | gpg --batch --yes \
-      --passphrase-fd 0 \
-      --symmetric --cipher-algo AES256 \
-      --output "$encrypted" \
-      "$archive"
-    log_warn "  No encryption key provided. Generated random key."
-    log_warn "  !! SAVE THIS KEY TO RECOVER THE BACKUP: $random_key"
-    # Store key hint (not the key itself)
-    echo "Key generated at $TIMESTAMP" > "${BACKUP_PATH}/metadata/key-hint.txt"
+    # Unreachable: check_encryption_material runs before archiving.
+    log_error "No encryption material configured."
+    rm -f "$archive"
+    cleanup error
+    return 1
   fi
 
   # Verify encryption
@@ -294,8 +372,7 @@ EOF
   rm -rf "$BACKUP_PATH"
 
   # Apply retention policy
-  log_info "Applying retention policy: ${RETENTION_DAYS} days"
-  find "$BACKUP_DIR" -name "*.gpg" -type f -mtime "+${RETENTION_DAYS}" -delete 2>/dev/null || true
+  apply_retention_policy "$BACKUP_DIR" "$RETENTION_DAYS"
 
   # Final integrity check
   log_info "Verifying backup integrity..."
@@ -317,6 +394,10 @@ main() {
         shift 2
         ;;
       --retention-days)
+        if [[ $# -lt 2 ]]; then
+          log_error "Missing value for --retention-days"
+          exit 1
+        fi
         RETENTION_DAYS="$2"
         shift 2
         ;;
@@ -324,7 +405,23 @@ main() {
         GPG_RECIPIENT="$2"
         shift 2
         ;;
+      --encryption-key-file)
+        if [[ $# -lt 2 ]]; then
+          log_error "Missing value for --encryption-key-file"
+          exit 1
+        fi
+        ENCRYPTION_KEY_FILE="$2"
+        shift 2
+        ;;
       --encryption-key)
+        # Deprecated: a key on the command line is visible in ps output and
+        # shell history. Still accepted for compatibility.
+        if [[ $# -lt 2 ]]; then
+          log_error "Missing value for --encryption-key"
+          exit 1
+        fi
+        log_warn "--encryption-key is deprecated because the key is visible in process listings;"
+        log_warn "use --encryption-key-file <path> or BACKUP_ENCRYPTION_KEY_FILE instead."
         ENCRYPTION_KEY="$2"
         shift 2
         ;;
@@ -333,9 +430,15 @@ main() {
         echo ""
         echo "Options:"
         echo "  --output-dir <path>       Backup output directory"
-        echo "  --retention-days <N>      Retention period in days (default: 90)"
+        echo "  --retention-days <N>      Retention period in days (positive integer, default: 90)"
         echo "  --gpg-recipient <id>      GPG recipient for encryption"
-        echo "  --encryption-key <key>    Symmetric encryption key"
+        echo "  --encryption-key-file <path>"
+        echo "                            File containing the symmetric encryption key"
+        echo "                            (or set BACKUP_ENCRYPTION_KEY_FILE)"
+        echo "  --encryption-key <key>    Deprecated: symmetric key on the command line"
+        echo ""
+        echo "One of --gpg-recipient, --encryption-key-file, BACKUP_ENCRYPTION_KEY_FILE"
+        echo "or BACKUP_ENCRYPTION_KEY is required; the script fails without one."
         echo "  --help                    Show this help"
         exit 0
         ;;
@@ -346,7 +449,17 @@ main() {
     esac
   done
 
+  # --output-dir may have changed BACKUP_DIR after the defaults were computed;
+  # stage the backup there too so tar finds it next to the archive.
+  BACKUP_PATH="${BACKUP_DIR}/${BACKUP_NAME}"
+  MANIFEST="${BACKUP_PATH}/manifest.json"
+
+  validate_retention_days "$RETENTION_DAYS" || exit 1
+  check_encryption_material || exit 1
+
   perform_backup
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

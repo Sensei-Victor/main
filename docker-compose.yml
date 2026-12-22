@@ -11,6 +11,11 @@
 #
 # Backend environment variables are injected at container start time via
 # env_file, so no rebuild is needed for backend config changes.
+#
+# Container hardening:
+#   All services drop all Linux capabilities (cap_drop: [ALL]), mount their
+#   root filesystem read-only (read_only: true), and declare explicit tmpfs
+#   scratch mounts for runtime state (e.g. /tmp and nginx cache/run dirs).
 
 services:
   backend:
@@ -21,6 +26,11 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
     env_file:
       - ./backend/.env
     ports:
@@ -53,6 +63,13 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /var/cache/nginx:rw,noexec,nosuid,size=64m
+      - /var/run:rw,noexec,nosuid,size=16m
     ports:
       - "${FRONTEND_PORT:-8080}:8080"
     healthcheck:

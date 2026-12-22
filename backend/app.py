@@ -89,6 +89,11 @@ except ImportError:
     reconcile_pending_registrations = None
     reconcile_registration = None
 
+try:
+    from registration_quarantine import record_registration_conflict
+except ImportError:
+    record_registration_conflict = None  # type: ignore[assignment]
+
 
 def build_reconcile_batch_report(
     *,
@@ -111,7 +116,12 @@ def build_reconcile_batch_report(
         "complete_batch": int(processed) == int(selected),
         "complete_backlog": int(deferred) == 0 and int(processed) == int(selected),
     }
-from idempotency import idempotent
+from idempotency import (
+    IntentConflictError,
+    idempotent,
+    persist_registration_intent,
+    registration_intent_digest,
+)
 from lineage import (
     LineageValidationError,
     canonical_lineage_manifest,
@@ -122,11 +132,16 @@ from storage import get_job_output_path
 from retention import init_retention_worker
 from metrics import collector as metrics_collector
 try:
-    from noir import generate_silent_witness, generate_aggregated_proof
+    from noir import (
+        configure_noir_timeout,
+        generate_aggregated_proof,
+        generate_silent_witness,
+    )
 except ImportError:
+    configure_noir_timeout = None
     generate_silent_witness = None
     generate_aggregated_proof = None
-from envelope import ALLOWED_TIERS, validate_v2 as validate_embed_metadata
+from envelope import ALLOWED_TIERS, is_hex_32, validate_v2 as validate_embed_metadata
 from metadata_errors import (
     METADATA_MALFORMED,
     METADATA_OVERSIZED,
@@ -136,12 +151,14 @@ from metadata_errors import (
 )
 from schema import discover_schemas, resolve_schema, validate_selective_disclosure_input
 from verification_receipt import build_verification_receipt
-from stego import canonical_metadata_hash, embed_metadata, extract_metadata, sha256_file
-try:
-    from stego import StegoLimitExceededError
-except (ImportError, AttributeError):
-    class StegoLimitExceededError(RuntimeError):  # type: ignore[no-redef]
-        pass
+from stego import (
+    StegoLimitExceededError,
+    canonical_metadata_hash,
+    configure_stego_limits,
+    embed_metadata,
+    extract_metadata,
+    sha256_file,
+)
 from capture_attestation import (
     build_assurance_schema,
     canonical_attestation_hash,
@@ -152,6 +169,7 @@ from c2pa import (
     C2paParseError,
     C2paTrustStatus,
     compute_privacy_flags,
+    build_assertion_compatibility_report,
     corroborate_binding,
     export_c2pa_manifest,
     parse_c2pa_manifest,
@@ -189,6 +207,10 @@ from admission import (
 )
 from webhook import WebhookWorker, queue_webhook_deliveries
 from quarantine import QuarantineError, isolate_upload, sniff_media_type_stream, sniff_media_type_path
+try:
+    from chain_indexer import index_freshness_summary
+except ImportError:
+    index_freshness_summary = None
 from strkey import validate_source_address, validate_contract_id
 from streaming_upload import (
     PrematureUploadTerminationError,
@@ -196,6 +218,7 @@ from streaming_upload import (
     SessionNotFoundError,
     StreamingFileStorage,
     UploadSessionError,
+    UploadState,
     create_streaming_file_storage,
     hash_paths_concat,
     resolve_temp_dir,
@@ -378,6 +401,13 @@ def clamp_lineage_limit(value: object, *, default: int = 25, maximum: int = 100)
 def create_app() -> Flask:
     load_dotenv()
     config = load_config()
+    configure_stego_limits(
+        memory_limit_bytes=config.stego_memory_limit_bytes,
+        cpu_limit_seconds=config.stego_cpu_limit_seconds,
+        pool_max_workers=config.stego_pool_max_workers,
+    )
+    if configure_noir_timeout is not None:
+        configure_noir_timeout(config.noir_proof_timeout_seconds)
     configure_tracing(
         enabled=config.tracing_enabled,
         service_name=config.tracing_service_name,
@@ -476,12 +506,14 @@ def create_app() -> Flask:
         max_queue=config.max_queue_size,
         max_per_identity=config.max_concurrent_per_identity,
         timeout_seconds=config.admission_timeout_seconds,
+        max_temp_storage_per_identity=config.upload_temp_budget_bytes,
     )
 
     upload_session_store = ResumableUploadSessionStore(
         base_dir=resolve_temp_dir(getattr(config, "upload_temp_dir", None)) or tempfile.gettempdir(),
         default_chunk_size=getattr(config, "upload_chunk_bytes", None),
         default_max_size=getattr(config, "upload_max_bytes", None) if getattr(config, "upload_max_bytes", None) is not None else config.max_video_bytes,
+        session_ttl_seconds=config.upload_session_ttl_seconds,
     )
 
     @app.before_request
@@ -707,15 +739,20 @@ def create_app() -> Flask:
             # REGISTER_API_KEY_PREVIOUS has its own optional expiry.
             expires = config.register_api_key_expires
             primary_expired = expires is not None and now >= expires
+            entry_expired = (
+                principal is not None
+                and principal.expires_at is not None
+                and now >= principal.expires_at
+            )
             previous_expires = config.register_api_key_previous_expires
-            if primary_expired:
+            if primary_expired or entry_expired:
                 principal = None
             if principal is None and previous_principal is not None and (
                 previous_expires is None or now < previous_expires
             ):
                 principal = previous_principal
             if principal is None:
-                if primary_expired:
+                if primary_expired or entry_expired:
                     return reject(register_auth.REASON_EXPIRED, "API key has expired")
                 return reject(register_auth.REASON_INVALID, "Invalid API key")
 
@@ -904,6 +941,27 @@ def create_app() -> Flask:
         video.seek(0)
         return size <= effective_max
 
+    def _expected_upload_size(video) -> int:
+        """
+        Estimate the expected upload size for storage budget reservation.
+        
+        Returns the maximum possible size based on:
+        - Content-Length header (if available and reasonable)
+        - Configured max_video_bytes / upload_max_bytes
+        - Falls back to max_video_bytes
+        """
+        # Use Content-Length if available (includes multipart overhead)
+        if request.content_length is not None and request.content_length > 0:
+            # Cap at the configured maximum to avoid reserving more than needed
+            upload_max = getattr(config, "upload_max_bytes", None)
+            effective_max = max(0, int(upload_max)) if upload_max is not None else config.max_video_bytes
+            return min(request.content_length, effective_max + UPLOAD_MULTIPART_OVERHEAD_BYTES)
+        
+        # Fall back to the configured maximum
+        upload_max = getattr(config, "upload_max_bytes", None)
+        effective_max = max(0, int(upload_max)) if upload_max is not None else config.max_video_bytes
+        return effective_max + UPLOAD_MULTIPART_OVERHEAD_BYTES
+
     def _enable_streaming_for_large_uploads():
         """Wrap large multipart uploads with bounded-chunk stream hashing."""
         threshold = getattr(
@@ -949,73 +1007,89 @@ def create_app() -> Flask:
                 MetadataError(METADATA_OVERSIZED, "metadata is too large")
             )
 
+        # Reserve temporary upload storage budget
+        identity = _get_client_identity()
+        expected_size = _expected_upload_size(video)
+        reserved_ok, reserve_reason = admission_controller.reserve_storage(identity, expected_size)
+        if not reserved_ok:
+            return jsonify({
+                "error": "storage budget exceeded",
+                "reason": reserve_reason
+            }), 503
+
         try:
-            metadata = json.loads(metadata_raw)
-        except json.JSONDecodeError:
-            return metadata_error_response(
-                MetadataError(METADATA_MALFORMED, "metadata must be valid JSON")
+            try:
+                metadata = json.loads(metadata_raw)
+            except json.JSONDecodeError:
+                return metadata_error_response(
+                    MetadataError(METADATA_MALFORMED, "metadata must be valid JSON")
+                )
+            try:
+                validate_embed_metadata(metadata)
+            except MetadataError as exc:
+                return metadata_error_response(exc)
+            except ValueError as exc:
+                return metadata_error_response(classify_validation_error(exc))
+
+            normalized_name = normalize_filename(video.filename)
+            try:
+                quarantine_context = isolate_upload(
+                    video,
+                    filename=normalized_name,
+                    content_type=video.content_type,
+                )
+                with quarantine_context as quarantined_path, EncryptedWorkspace() as workspace:
+                    source_url = workspace.get_url("source.video")
+                    output_url = workspace.get_url("embedded.mp4")
+                    with quarantined_path.open("rb") as quarantined:
+                        workspace.write_encrypted(
+                            "source.video",
+                            quarantined,
+                            size=quarantined_path.stat().st_size,
+                        )
+
+                    embed_metadata(source_url, output_url, metadata)
+                    output_bytes = workspace.read_decrypted("embedded.mp4")
+                    source_hash = workspace.sha256("source.video")
+                    embedded_hash = workspace.sha256("embedded.mp4")
+                    metadata_hash = canonical_metadata_hash(metadata)
+            except QuarantineError as exc:
+                return error_response(
+                    code=UNSUPPORTED_MEDIA_TYPE,
+                    message=str(exc),
+                    status=400,
+                )
+
+            db_event = insert_proof_event(
+                event_type="embed",
+                file_name=normalized_name,
+                video_hash=embedded_hash,
+                metadata_hash=metadata_hash,
+                proof_id=metadata.get("proofId"),
+                tier=metadata.get("tier"),
+                embedded_hash=embedded_hash,
+                metadata=redact_metadata(metadata),
             )
-        try:
-            validate_embed_metadata(metadata)
-        except MetadataError as exc:
-            return metadata_error_response(exc)
-        except ValueError as exc:
-            return metadata_error_response(classify_validation_error(exc))
 
-        normalized_name = normalize_filename(video.filename)
-        try:
-            quarantine_context = isolate_upload(
-                video,
-                filename=normalized_name,
-                content_type=video.content_type,
-            )
-            with quarantine_context as quarantined_path, EncryptedWorkspace() as workspace:
-                source_url = workspace.get_url("source.video")
-                output_url = workspace.get_url("embedded.mp4")
-                with quarantined_path.open("rb") as quarantined:
-                    workspace.write_encrypted(
-                        "source.video",
-                        quarantined,
-                        size=quarantined_path.stat().st_size,
-                    )
+            if db_event and db_event.get("id"):
+                queue_webhook_deliveries(db_event["id"])
 
-                embed_metadata(source_url, output_url, metadata)
-                output_bytes = workspace.read_decrypted("embedded.mp4")
-                source_hash = workspace.sha256("source.video")
-                embedded_hash = workspace.sha256("embedded.mp4")
-                metadata_hash = canonical_metadata_hash(metadata)
-        except QuarantineError as exc:
-            return error_response(
-                code=UNSUPPORTED_MEDIA_TYPE,
-                message=str(exc),
-                status=400,
-            )
-
-        db_event = insert_proof_event(
-            event_type="embed",
-            file_name=normalized_name,
-            video_hash=embedded_hash,
-            metadata_hash=metadata_hash,
-            proof_id=metadata.get("proofId"),
-            tier=metadata.get("tier"),
-            embedded_hash=embedded_hash,
-            metadata=redact_metadata(metadata),
-        )
-
-        if db_event and db_event.get("id"):
-            queue_webhook_deliveries(db_event["id"])
-
-        response = Response(output_bytes, mimetype="video/mp4")
-        response.headers["Content-Disposition"] = 'attachment; filename="harpocrates-evidence.mp4"'
-        response.headers["X-Harpocrates-Source-Hash"] = source_hash
-        response.headers["X-Harpocrates-Embedded-Hash"] = embedded_hash
-        response.headers["X-Harpocrates-Metadata-Hash"] = metadata_hash
-        response.headers["X-Harpocrates-Db-Event"] = str(db_event)
-        if config.expose_metadata_header:
-            response.headers["X-Harpocrates-Metadata"] = base64.b64encode(
-                json.dumps(metadata, separators=(",", ":"), sort_keys=True).encode("utf-8")
-            ).decode("ascii")
-        return response
+            response = Response(output_bytes, mimetype="video/mp4")
+            response.headers["Content-Disposition"] = 'attachment; filename="harpocrates-evidence.mp4"'
+            response.headers["X-Harpocrates-Source-Hash"] = source_hash
+            response.headers["X-Harpocrates-Embedded-Hash"] = embedded_hash
+            response.headers["X-Harpocrates-Metadata-Hash"] = metadata_hash
+            _db_event_header = _format_db_event_header(db_event)
+            if _db_event_header:
+                response.headers["X-Harpocrates-Db-Event"] = _db_event_header
+            if config.expose_metadata_header:
+                response.headers["X-Harpocrates-Metadata"] = base64.b64encode(
+                    json.dumps(metadata, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                ).decode("ascii")
+            return response
+        finally:
+            # Release the storage reservation regardless of outcome
+            admission_controller.release_storage(identity, expected_size)
 
     def _extract_upload_session_auth() -> tuple[str | None, str | None]:
         auth_header = request.headers.get("Authorization", "").strip()
@@ -1089,15 +1163,46 @@ def create_app() -> Flask:
 
     @app.put("/api/stego/upload-session/<session_id>/chunk/<int:chunk_index>")
     @limiter.limit(config.ratelimit_upload_chunk)
+    @require_capacity(admission_controller)
     def upload_chunk(session_id: str, chunk_index: int):
         chunk = request.files.get("chunk")
         if chunk is None:
             return jsonify({"error": "chunk is required"}), 400
         if chunk_index < 0:
             return jsonify({"error": "chunk_index must be non-negative"}), 400
+        if chunk_index >= upload_session_store.max_chunks:
+            return error_response(
+                code="INVALID_CHUNK_INDEX",
+                message="chunk_index is out of bounds",
+                status=400,
+            )
 
         session_token, owner = _extract_upload_session_auth()
         chunk_sha256 = (request.headers.get("X-Chunk-Sha256") or "").strip() or None
+        # Declared size (X-Declared-Size) binds to the session's expected size on
+        # first use; a later chunk declaring a different size is rejected.
+        declared_size_header = request.headers.get("X-Declared-Size")
+        if declared_size_header is not None:
+            try:
+                declared_size = int(declared_size_header)
+            except ValueError:
+                return jsonify({"error": "X-Declared-Size must be an integer"}), 400
+            if declared_size < 0:
+                return jsonify({"error": "X-Declared-Size must be non-negative"}), 400
+            try:
+                bound = upload_session_store.bind_declared_size(
+                    session_id, declared_size, session_token=session_token, owner=owner
+                )
+            except SessionNotFoundError:
+                return jsonify({"error": "session not found"}), 404
+            except UploadSessionError as exc:
+                return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+            if bound != declared_size:
+                return jsonify({
+                    "error": "declared size mismatch",
+                    "expected": bound,
+                    "received": declared_size,
+                }), 400
         try:
             progress, total_bytes = upload_session_store.write_chunk(
                 session_id,
@@ -1106,6 +1211,7 @@ def create_app() -> Flask:
                 session_token=session_token,
                 owner=owner,
                 chunk_sha256=chunk_sha256,
+                admission_ticket_id=getattr(getattr(g, "admission_ticket", None), "id", None),
             )
         except RequestEntityTooLarge:
             return jsonify({"error": "chunk exceeds size limit"}), 413
@@ -1113,6 +1219,15 @@ def create_app() -> Flask:
             return jsonify({"error": "session not found"}), 404
         except UploadSessionError as exc:
             return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+
+
+        declared = upload_session_store.declared_size(session_id)
+        if declared is not None and total_bytes > declared:
+            return jsonify({
+                "error": "total uploaded bytes exceeds declared size",
+                "declared": declared,
+                "uploaded": total_bytes,
+            }), 400
 
         return jsonify({
             "ok": True,
@@ -1122,6 +1237,21 @@ def create_app() -> Flask:
             "totalBytes": total_bytes,
             "encrypted": True,
         })
+
+    @app.post("/api/stego/upload-session/<session_id>/cancel")
+    @limiter.limit(config.ratelimit_upload_session)
+    def cancel_upload_session(session_id: str):
+        session_token, owner = _extract_upload_session_auth()
+        try:
+            upload_session_store.cancel_session(
+                session_id,
+                session_token=session_token,
+                owner=owner,
+                admission_controller=admission_controller,
+            )
+        except UploadSessionError as exc:
+            return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+        return jsonify({"ok": True, "sessionId": session_id, "state": UploadState.CANCELLED.value})
 
     @app.post("/api/stego/upload-session/<session_id>/commit")
     @limiter.limit(config.ratelimit_upload_session)
@@ -1144,6 +1274,14 @@ def create_app() -> Flask:
             return jsonify({"error": "session not found"}), 404
         except UploadSessionError as exc:
             return error_response(code=exc.code, message=str(exc), status=exc.status_code)
+
+        # Validate declared size consistency at commit time.
+        if session.expected_size is not None and session.total_bytes != session.expected_size:
+            return jsonify({
+                "error": "total uploaded bytes does not match declared size",
+                "declared": session.expected_size,
+                "uploaded": session.total_bytes,
+            }), 400
 
         metadata_raw = request.form.get("metadata")
         if metadata_raw is None:
@@ -1206,12 +1344,18 @@ def create_app() -> Flask:
                     admission_controller,
                     admission_identity,
                     endpoint=endpoint,
-                ):
+                ) as admission_ticket, upload_session_store.cancellation_handle(
+                    session_id
+                ).writer(admission_ticket.id) as cancellation:
                     output_path = Path(tmp_dir) / "embedded.mp4"
                     embed_metadata(combined_path, output_path, metadata)
                     output_bytes = output_path.read_bytes()
                     embedded_hash = sha256_file(output_path)
                     metadata_hash = canonical_metadata_hash(metadata)
+                    # A cancel that landed mid-embed discards the result.
+                    cancellation.check_cancelled()
+            except UploadSessionError as exc:
+                return error_response(code=exc.code, message=str(exc), status=exc.status_code)
             except AdmissionRejectedError as exc:
                 response = jsonify({
                     "error": "service overloaded",
@@ -1244,7 +1388,9 @@ def create_app() -> Flask:
         response.headers["X-Harpocrates-Source-Hash"] = source_hash
         response.headers["X-Harpocrates-Embedded-Hash"] = embedded_hash
         response.headers["X-Harpocrates-Metadata-Hash"] = metadata_hash
-        response.headers["X-Harpocrates-Db-Event"] = str(db_event)
+        _db_event_header = _format_db_event_header(db_event)
+        if _db_event_header:
+            response.headers["X-Harpocrates-Db-Event"] = _db_event_header
         response.headers["X-Harpocrates-Retention-Class"] = retention_class
         if config.expose_metadata_header:
             response.headers["X-Harpocrates-Metadata"] = base64.b64encode(
@@ -1270,62 +1416,76 @@ def create_app() -> Flask:
             return jsonify({"error": "video payload exceeds size limit"}), 413
         validate_video_upload(video)
 
-        normalized_name = normalize_filename(video.filename)
+        # Reserve temporary upload storage budget
+        identity = _get_client_identity()
+        expected_size = _expected_upload_size(video)
+        reserved_ok, reserve_reason = admission_controller.reserve_storage(identity, expected_size)
+        if not reserved_ok:
+            return jsonify({
+                "error": "storage budget exceeded",
+                "reason": reserve_reason
+            }), 503
+
         try:
-            quarantine_context = isolate_upload(
-                video,
-                filename=normalized_name,
-                content_type=video.content_type,
+            normalized_name = normalize_filename(video.filename)
+            try:
+                quarantine_context = isolate_upload(
+                    video,
+                    filename=normalized_name,
+                    content_type=video.content_type,
+                )
+                with quarantine_context as quarantined_path, EncryptedWorkspace() as workspace:
+                    source_url = workspace.get_url("source.video")
+                    with quarantined_path.open("rb") as quarantined:
+                        workspace.write_encrypted(
+                            "source.video",
+                            quarantined,
+                            size=quarantined_path.stat().st_size,
+                        )
+                    metadata = extract_metadata(source_url)
+                    video_hash = workspace.sha256("source.video")
+                    metadata_hash = canonical_metadata_hash(metadata) if metadata else None
+            except QuarantineError as exc:
+                return error_response(
+                    code=UNSUPPORTED_MEDIA_TYPE,
+                    message=str(exc),
+                    status=400,
+                )
+
+            retention_class = request.headers.get("X-Harpocrates-Retention-Class") or (metadata.get("retentionClass", "default") if metadata else "default")
+            if retention_class not in config.retention_classes:
+                return jsonify({"error": f"invalid retention class: {retention_class}"}), 400
+            retention_days = config.retention_classes[retention_class]
+            expires_at = None
+            if retention_days >= 0:
+                expires_at = datetime.now(timezone.utc) + timedelta(days=retention_days)
+
+            db_event = insert_proof_event(
+                event_type="extract",
+                file_name=normalized_name,
+                video_hash=video_hash,
+                metadata_hash=metadata_hash,
+                proof_id=metadata.get("proofId") if metadata else None,
+                tier=metadata.get("tier") if metadata else None,
+                retention_class=retention_class,
+                expires_at=expires_at,
+                metadata=redact_metadata(metadata),
             )
-            with quarantine_context as quarantined_path, EncryptedWorkspace() as workspace:
-                source_url = workspace.get_url("source.video")
-                with quarantined_path.open("rb") as quarantined:
-                    workspace.write_encrypted(
-                        "source.video",
-                        quarantined,
-                        size=quarantined_path.stat().st_size,
-                    )
-                metadata = extract_metadata(source_url)
-                video_hash = workspace.sha256("source.video")
-                metadata_hash = canonical_metadata_hash(metadata) if metadata else None
-        except QuarantineError as exc:
-            return error_response(
-                code=UNSUPPORTED_MEDIA_TYPE,
-                message=str(exc),
-                status=400,
+
+            if db_event and db_event.get("id"):
+                queue_webhook_deliveries(db_event["id"])
+
+            return jsonify(
+                {
+                    "video_hash": video_hash,
+                    "metadata_hash": metadata_hash,
+                    "metadata": metadata,
+                    "db_event": db_event,
+                }
             )
-
-        retention_class = request.headers.get("X-Harpocrates-Retention-Class") or (metadata.get("retentionClass", "default") if metadata else "default")
-        if retention_class not in config.retention_classes:
-            return jsonify({"error": f"invalid retention class: {retention_class}"}), 400
-        retention_days = config.retention_classes[retention_class]
-        expires_at = None
-        if retention_days >= 0:
-            expires_at = datetime.now(timezone.utc) + timedelta(days=retention_days)
-
-        db_event = insert_proof_event(
-            event_type="extract",
-            file_name=normalized_name,
-            video_hash=video_hash,
-            metadata_hash=metadata_hash,
-            proof_id=metadata.get("proofId") if metadata else None,
-            tier=metadata.get("tier") if metadata else None,
-            retention_class=retention_class,
-            expires_at=expires_at,
-            metadata=redact_metadata(metadata),
-        )
-
-        if db_event and db_event.get("id"):
-            queue_webhook_deliveries(db_event["id"])
-
-        return jsonify(
-            {
-                "video_hash": video_hash,
-                "metadata_hash": metadata_hash,
-                "metadata": metadata,
-                "db_event": db_event,
-            }
-        )
+        finally:
+            # Release the storage reservation regardless of outcome
+            admission_controller.release_storage(identity, expected_size)
 
     @app.get("/api/proofs")
     def proofs():
@@ -1371,6 +1531,7 @@ def create_app() -> Flask:
                 message="video_hash must be a 32-byte hex string",
                 status=400,
             )
+        video_hash = video_hash.lower()
 
         limit = request.args.get("limit", "25")
         cursor_token = request.args.get("cursor")
@@ -1428,6 +1589,7 @@ def create_app() -> Flask:
                 message="output_digest must be a 32-byte hex string",
                 status=400,
             )
+        output_digest = output_digest.lower()
 
         record = find_lineage_by_output_digest(output_digest)
         if not record:
@@ -1453,6 +1615,8 @@ def create_app() -> Flask:
             return jsonify({"error": "outputDigest is required"}), 400
         if not is_hex_32(output_digest):
             return jsonify({"error": "outputDigest must be a 32-byte hex string"}), 400
+        output_digest = output_digest.lower()
+        payload = {**payload, "outputDigest": output_digest}
 
         try:
             manifest_canonical = canonical_lineage_manifest(payload)
@@ -1522,12 +1686,17 @@ def create_app() -> Flask:
                 results.append({"status": "malformed", "error": "must provide videoHash or proofId", "index": idx})
                 continue
 
+            if video_hash is not None:
+                video_hash = video_hash.lower()
+            if proof_id is not None:
+                proof_id = proof_id.lower()
+
             try:
                 events = []
                 if video_hash:
                     events, _ = find_proof_events_by_video(video_hash)
                     if proof_id:
-                        events = [e for e in events if e.get("proof_id") == proof_id]
+                        events = [e for e in events if (e.get("proof_id") or "").lower() == proof_id]
                 else:
                     events = find_proof_events_by_proof_id(proof_id)
                 
@@ -1599,6 +1768,10 @@ def create_app() -> Flask:
                     status=400,
                     cli_code=MALFORMED_INPUT,
                 )
+
+        video_hash = video_hash.lower()
+        metadata_hash = metadata_hash.lower()
+        proof_id = proof_id.lower()
 
         tier = payload.get("tier")
         if tier not in ALLOWED_TIERS:
@@ -1723,10 +1896,37 @@ def create_app() -> Flask:
                 claimed_capture_time=claimed_capture_time,
             )
         except ConflictError as exc:
+            # Retain the contradictory claim for operator review without
+            # publishing private evidence metadata in the diagnostic.
+            exc._proof_id = proof_id  # type: ignore[attr-defined]
+            exc._video_hash = video_hash  # type: ignore[attr-defined]
+            exc._source_address = validated_source_address  # type: ignore[attr-defined]
+            if record_registration_conflict is not None:
+                try:
+                    record_registration_conflict(exc, tx_hash=normalized_tx_hash)
+                except Exception:
+                    pass  # quarantine failure must never suppress the 409
             return jsonify({
                 "error": "idempotency key reused with conflicting payload",
                 "conflict_field": exc.field,
             }), 409
+
+        intent_digest = None
+        if normalized_tx_hash:
+            intent_digest = registration_intent_digest(
+                video_hash=video_hash,
+                metadata_hash=metadata_hash,
+                proof_id=proof_id,
+                tier=tier,
+                source_address=validated_source_address,
+                contract_id=validated_contract_id,
+            )
+            try:
+                persist_registration_intent(normalized_tx_hash, intent_digest)
+            except IntentConflictError:
+                return jsonify({
+                    "error": "transaction hash is already bound to a different registration intent",
+                }), 409
 
         if db_event and db_event.get("id") and created:
             # A newly registered proof can change the on-chain verification
@@ -1735,10 +1935,21 @@ def create_app() -> Flask:
             app.extensions["verifier_cache"].invalidate_proof(proof_id)
             queue_webhook_deliveries(db_event["id"])
             if normalized_tx_hash:
-                enqueue_job("verify_tx", {"proof_id": proof_id, "tx_hash": normalized_tx_hash, "contract_id": validated_contract_id})
+                enqueue_job(
+                    "verify_tx",
+                    {
+                        "proof_id": proof_id,
+                        "tx_hash": normalized_tx_hash,
+                        "contract_id": validated_contract_id,
+                        "intent_digest": intent_digest,
+                    },
+                )
 
         status = 201 if created else 200
-        return jsonify({"ok": True, "db_event": db_event, "created": created}), status
+        body = {"ok": True, "db_event": db_event, "created": created}
+        if intent_digest is not None:
+            body["intentDigest"] = intent_digest
+        return jsonify(body), status
 
     @app.post("/api/proofs/reconcile")
     def reconcile_registration_confirmations():
@@ -1842,6 +2053,7 @@ def create_app() -> Flask:
         evidence_digest = payload.get("evidenceDigest")
         if not is_hex_32(evidence_digest):
             return jsonify({"error": "evidenceDigest must be a 32-byte hex string"}), 400
+        evidence_digest = evidence_digest.lower()
         
         from time_attestation import create_time_attestation, encode_time_attestation, check_backdating_risk
         
@@ -1944,6 +2156,7 @@ def create_app() -> Flask:
         evidence_digest = payload.get("evidenceDigest")
         if not is_hex_32(evidence_digest):
             return jsonify({"error": "evidenceDigest must be a 32-byte hex string"}), 400
+        evidence_digest = evidence_digest.lower()
         
         from time_attestation import (
             decode_time_attestation,
@@ -1968,6 +2181,7 @@ def create_app() -> Flask:
     def proof_history(proof_id: str):
         if not is_hex_32(proof_id):
             return jsonify({"error": "proof_id must be a 32-byte hex string"}), 400
+        proof_id = proof_id.lower()
 
         limit = request.args.get("limit", "50")
         offset = request.args.get("offset", "0")
@@ -1996,6 +2210,7 @@ def create_app() -> Flask:
 
         if not is_hex_32(proof_id):
             return jsonify({"error": "proofId must be a 32-byte hex string"}), 400
+        proof_id = proof_id.lower()
         if not isinstance(action, str) or not action:
             return jsonify({"error": "action is required"}), 400
         if reason_code is None or not isinstance(reason_code, int):
@@ -2041,6 +2256,7 @@ def create_app() -> Flask:
                 message="videoHash must be a 32-byte hex string",
                 status=400,
             )
+        video_hash = video_hash.lower()
         credential_secret = payload.get("credentialSecret")
         nullifier_secret = payload.get("nullifierSecret")
         if not is_field_decimal(credential_secret):
@@ -2057,11 +2273,18 @@ def create_app() -> Flask:
             )
 
         verifier_scope = payload.get("verifierScope", "0")
-        if not is_field_decimal(verifier_scope):
+        if verifier_scope != "0" and not is_field_decimal(verifier_scope):
             return jsonify({"error": "verifierScope must be a decimal field string"}), 400
         epoch = payload.get("epoch", 0)
-        if not isinstance(epoch, int) or epoch < 0:
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
             return jsonify({"error": "epoch must be a non-negative integer"}), 400
+
+        if generate_silent_witness is None:
+            return error_response(
+                code=INTERNAL_ERROR,
+                message="Noir proof generator is unavailable",
+                status=500,
+            )
 
         try:
             proof = generate_silent_witness(
@@ -2071,6 +2294,12 @@ def create_app() -> Flask:
                 verifier_scope,
                 epoch,
             )
+        except ValueError:
+            return error_response(
+                code=VALIDATION_ERROR,
+                message="invalid Noir prover inputs",
+                status=400,
+            )
         except RuntimeError as exc:
             app.logger.error("Noir proof generation failed: %s", exc, exc_info=True)
             return error_response(
@@ -2079,7 +2308,7 @@ def create_app() -> Flask:
                 status=500,
             )
 
-        return jsonify({"job_id": job_id, "status": "pending"}), 202
+        return jsonify({"ok": True, "proof": proof})
 
     @app.get("/api/jobs/<int:job_id>")
     def get_job_status(job_id: int):
@@ -2130,7 +2359,9 @@ def create_app() -> Flask:
         if result.get("metadata_hash"):
             response.headers["X-Harpocrates-Metadata-Hash"] = result["metadata_hash"]
         if result.get("db_event"):
-            response.headers["X-Harpocrates-Db-Event"] = str(result["db_event"])
+            _db_event_header = _format_db_event_header(result["db_event"])
+            if _db_event_header:
+                response.headers["X-Harpocrates-Db-Event"] = _db_event_header
             
         return response
 
@@ -2147,6 +2378,9 @@ def create_app() -> Flask:
         app.webhook_worker = webhook_worker
 
     @app.post("/api/noir/silent-witness/aggregate")
+    @limiter.limit(config.ratelimit_aggregate_proof)
+    @require_capacity(admission_controller)
+    @idempotent("silent-witness-aggregate")
     def silent_witness_aggregate():
         """Generate a bounded aggregated proof for multiple video hashes.
 
@@ -2189,9 +2423,12 @@ def create_app() -> Flask:
                 "error": f"videoHashes exceeds maximum aggregation size ({MAX_AGGREGATION_SIZE})"
             }), 400
 
+        normalized_video_hashes = []
         for i, video_hash in enumerate(video_hashes):
             if not is_hex_32(video_hash):
                 return jsonify({"error": f"videoHashes[{i}] must be a 32-byte hex string"}), 400
+            normalized_video_hashes.append(video_hash.lower())
+        video_hashes = normalized_video_hashes
 
         credential_secret = payload.get("credentialSecret")
         nullifier_secret = payload.get("nullifierSecret")
@@ -2215,7 +2452,12 @@ def create_app() -> Flask:
                 nullifier_secret,
             )
         except (ValueError, RuntimeError) as exc:
-            return jsonify({"error": str(exc)}), 500
+            app.logger.error("Noir aggregate proof generation failed: %s", exc, exc_info=True)
+            return error_response(
+                code=INTERNAL_ERROR,
+                message="Noir aggregate proof generation failed",
+                status=500,
+            )
 
         return jsonify({"ok": True, "proof": proof})
 
@@ -2242,6 +2484,7 @@ def create_app() -> Flask:
     def get_schema(schema_hash: str):
         if not is_hex_32(schema_hash):
             return jsonify({"error": "schemaHash must be a 32-byte hex string"}), 400
+        schema_hash = schema_hash.lower()
         schema = resolve_schema(schema_hash)
         if schema is None:
             return jsonify({"error": "schema not found"}), 404
@@ -2335,6 +2578,7 @@ def create_app() -> Flask:
                 status=400,
                 cli_code=MALFORMED_INPUT,
             )
+        evidence_digest = evidence_digest.lower()
 
         device_key = payload.get("device_key")
         if device_key is None:
@@ -2347,6 +2591,8 @@ def create_app() -> Flask:
                 status=400,
                 cli_code=MALFORMED_INPUT,
             )
+        if device_key is not None:
+            device_key = device_key.lower()
 
         try:
             decoded = decode_attestation(attestation_raw)
@@ -2623,12 +2869,74 @@ def create_app() -> Flask:
             "hashes_compared": list(corroboration.compared_fields) if corroboration else [],
             "unknown_assertions": unknown,
             "privacy_flags": compute_privacy_flags(parsed).to_dict(),
+            "compatibility_report": parsed.compatibility_report.to_dict(),
             "note": (
                 "C2PA trust status is independent of Harpocrates on-chain and ZK "
                 "verification. A matching 'expected' block is integrity "
                 "corroboration only. Corroborate this binding against on-chain "
                 "records before making any trust decision."
             ),
+        })
+
+    @app.post("/api/c2pa/compatibility")
+    def c2pa_compatibility():
+        """
+        Return a C2PA critical-assertion compatibility report for a manifest.
+
+        Classifies assertions into supported, optional unknown, and required
+        unknown assertions. Unsupported critical semantics are reported with
+        ``compatible: false`` and ``fail_closed: true`` (and rejected fail-closed
+        by ``POST /api/c2pa/import``).
+        """
+        if not request.is_json:
+            return error_response(
+                code=VALIDATION_ERROR,
+                message="JSON body is required",
+                status=400,
+            )
+        body = request.get_json(silent=True) or {}
+
+        if "manifest" not in body:
+            return error_response(
+                code=VALIDATION_ERROR,
+                message="missing required field: manifest",
+                status=400,
+            )
+
+        manifest_raw = body["manifest"]
+        if isinstance(manifest_raw, dict):
+            try:
+                import json as _json
+                manifest_bytes = _json.dumps(manifest_raw, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError):
+                return error_response(
+                    code=VALIDATION_ERROR,
+                    message="manifest object could not be serialised",
+                    status=400,
+                )
+        elif isinstance(manifest_raw, str):
+            manifest_bytes = manifest_raw.encode("utf-8")
+        else:
+            return error_response(
+                code=VALIDATION_ERROR,
+                message="manifest must be a JSON object or string",
+                status=400,
+            )
+
+        try:
+            report = build_assertion_compatibility_report(manifest_bytes)
+        except C2paParseError as exc:
+            err_payload = exc.to_dict()
+            return error_response(
+                code=VALIDATION_ERROR,
+                message=f"C2PA manifest parse failed: {err_payload['reason']}"
+                        + (f" (field: {err_payload['field']})" if err_payload.get("field") else ""),
+                status=400,
+            )
+
+        return ok_response({
+            "compatibility_report": report.to_dict(),
+            "trust_status": C2paTrustStatus.SIGNATURE_NOT_CHECKED.value,
         })
 
     return app
@@ -2679,16 +2987,6 @@ def current_trace_fields() -> dict:
         route=request_route() if request else None,
         path=getattr(request, "path", None),
     )
-
-
-def is_hex_32(value: object) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    try:
-        int(value, 16)
-    except ValueError:
-        return False
-    return True
 
 
 # Fields of an internal job record that GET /api/jobs/<id> never returns:
@@ -2847,6 +3145,37 @@ def redact_metadata(value: object) -> dict | None:
     if not isinstance(value, dict):
         return None
     return redact_sensitive(value)
+
+
+def _format_db_event_header(db_event: object) -> str | None:
+    """Return a stable string for the ``X-Harpocrates-Db-Event`` response header.
+
+    The header carries only the numeric event id so that CORS-exposed clients
+    receive a machine-readable identifier rather than a Python dict repr.
+
+    Accepted forms:
+
+    * ``dict`` with an ``"id"`` key (the shape returned by
+      :func:`db.insert_proof_event` and stored in job results by workers) —
+      the ``id`` value is converted to a decimal string.
+    * ``int`` or any type whose ``str()`` representation is already a plain
+      integer string (legacy job result stores that wrote the id directly).
+
+    Returns ``None`` when the value is ``None``, falsy, or carries no
+    extractable id, so callers can guard with ``if _format_db_event_header(x)``.
+    """
+    if db_event is None:
+        return None
+    if isinstance(db_event, dict):
+        event_id = db_event.get("id")
+        if event_id is None:
+            return None
+        return str(int(event_id))
+    # int, or a legacy scalar already written as the id directly
+    try:
+        return str(int(db_event))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def video_tooling_ready() -> bool:

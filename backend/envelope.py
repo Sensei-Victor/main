@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import re
 import struct
 import zlib
@@ -27,6 +28,16 @@ MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_DECOMPRESSED_BYTES = MAX_PAYLOAD_BYTES
 ALLOWED_TIERS = {"silent", "source", "seal"}
 _HEX_32_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
+# Base fields that carry a 32-byte hex digest. Validation accepts either case,
+# so canonicalization folds them to lowercase: the same statement must always
+# produce the same canonical bytes and therefore the same metadata hash.
+HEX_DIGEST_FIELDS = ("sourceHash", "proofId")
+# Field names that may be reported in a ``MetadataError``. Unknown v2 keys are
+# caller-supplied, so they are never echoed back (see ``metadata_errors``).
+_REPORTABLE_FIELDS = frozenset(
+    {"protocol", "version", "tier", "sourceHash", "proofId", "timestamp"}
+)
+_NON_FINITE_MESSAGE = "metadata must not contain non-finite numbers (NaN or Infinity)"
 
 
 def canonical_metadata_hash(metadata: dict[str, Any]) -> str:
@@ -35,15 +46,97 @@ def canonical_metadata_hash(metadata: dict[str, Any]) -> str:
 
 
 def _canonical_json(metadata: dict[str, Any]) -> bytes:
-    return json.dumps(metadata, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    """Serialize ``metadata`` to its canonical JSON bytes.
+
+    * keys are sorted and separators are compact;
+    * hex digest fields (``HEX_DIGEST_FIELDS``) are folded to lowercase;
+    * ``NaN``/``Infinity`` are rejected with ``METADATA_INVALID_FIELD``: they are
+      not valid JSON, and Python's default encoder would emit them as bare
+      tokens other implementations cannot reproduce.
+    """
+    _reject_non_finite(metadata)
+    normalized = _normalize_hex_digests(metadata)
+    try:
+        encoded = json.dumps(
+            normalized, separators=(",", ":"), sort_keys=True, allow_nan=False
+        )
+    except ValueError as exc:
+        # ``_reject_non_finite`` already covers dicts/lists/tuples; this is the
+        # backstop for any other container the encoder can still walk into.
+        if "out of range float" not in str(exc).lower():
+            raise
+        raise MetadataError(METADATA_INVALID_FIELD, _NON_FINITE_MESSAGE) from None
+    return encoded.encode("utf-8")
 
 
-def _is_hex_32(value: Any) -> bool:
+def _normalize_hex_digests(metadata: Any) -> Any:
+    """Return ``metadata`` with valid hex digest fields lowercased.
+
+    The input is never mutated; a shallow copy is made only when a field
+    actually changes. Values that are not well-formed 32-byte hex strings are
+    left untouched so hashing does not hide validation failures.
+    """
+    if not isinstance(metadata, dict):
+        return metadata
+    normalized: dict[str, Any] | None = None
+    for field in HEX_DIGEST_FIELDS:
+        value = metadata.get(field)
+        if _is_hex_32(value) and value != value.lower():
+            if normalized is None:
+                normalized = dict(metadata)
+            normalized[field] = value.lower()
+    return metadata if normalized is None else normalized
+
+
+def _is_non_finite(value: Any) -> bool:
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+def _non_finite_field(metadata: Any) -> tuple[bool, str | None]:
+    """Find a non-finite float anywhere in ``metadata``.
+
+    Returns ``(found, field)`` where ``field`` is the top-level key holding the
+    value when that key is a known, reportable metadata field. Iterative so a
+    deeply nested payload cannot exhaust the recursion limit.
+    """
+    if _is_non_finite(metadata):
+        return True, None
+    if isinstance(metadata, dict):
+        roots = list(metadata.items())
+    elif isinstance(metadata, (list, tuple)):
+        roots = [(None, item) for item in metadata]
+    else:
+        return False, None
+    for key, root in roots:
+        stack = [root]
+        while stack:
+            value = stack.pop()
+            if _is_non_finite(value):
+                field = key if key in _REPORTABLE_FIELDS else None
+                return True, field
+            if isinstance(value, dict):
+                stack.extend(value.values())
+            elif isinstance(value, (list, tuple)):
+                stack.extend(value)
+    return False, None
+
+
+def _reject_non_finite(metadata: Any) -> None:
+    found, field = _non_finite_field(metadata)
+    if found:
+        raise MetadataError(METADATA_INVALID_FIELD, _NON_FINITE_MESSAGE, field=field)
+
+
+def is_hex_32(value: Any) -> bool:
     if not isinstance(value, str):
         return False
-    # ``int(value, 16)`` also accepts a ``0x`` prefix and surrounding whitespace,
-    # which would let malformed hashes through; match the 32-byte hex shape exactly.
+    # ``int(value, 16)`` also accepts a ``0x`` prefix, digit-group underscores,
+    # and surrounding whitespace, which would let malformed hashes through;
+    # match the 32-byte hex shape exactly.
     return _HEX_32_PATTERN.fullmatch(value) is not None
+
+
+_is_hex_32 = is_hex_32
 
 
 def _validate_timestamp(value: Any) -> None:
@@ -113,6 +206,9 @@ def _validate_base_fields(metadata: dict[str, Any]) -> None:
             field="proofId",
         )
     _validate_timestamp(metadata.get("timestamp"))
+    # Reject NaN/Infinity anywhere (including unknown v2 fields) at the trust
+    # boundary, before the metadata is embedded or hashed.
+    _reject_non_finite(metadata)
 
 
 def validate_v1(metadata: dict[str, Any]) -> None:

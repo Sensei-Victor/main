@@ -16,9 +16,13 @@ import {
   scBytes32,
   scU32,
 } from './stellarEncoding'
+import { assertReleaseCompatibility } from './releaseCompatibility'
+import type { TransactionStateMachine } from './transactionStateMachine'
+import { sha256 } from './utils'
 import type {
-  ChainDisputeRecord,
   ChainProofRecord,
+  ChainVerifierState,
+  DelegationRecord,
   Hex32,
   IdentityTier,
   IssuerRecord,
@@ -35,12 +39,12 @@ const RPC_URL = import.meta.env.VITE_STELLAR_RPC_URL ?? 'https://soroban-testnet
 
 /**
  * The network passphrase the deployed contract was built against.
- * Exported so network-guard code can compare it with the wallet's deported
- * network without duplicating the constant.
+ * Exported so network-guard code can compare it with the wallet's
+ * reported network without duplicating the constant.
  */
 export const CONTRACT_NETWORK_PASSPHRASE: string = Networks.TESTNET
 
-const NETWORK_PASSTHRASE = CONTRACT_NETWORK_PASSPHRASE
+const NETWORK_PASSPHRASE = CONTRACT_NETWORK_PASSPHRASE
 const READONLY_SOURCE = import.meta.env.VITE_STELLAR_READONLY_SOURCE ?? ''
 const POLL_INTERVAL_MS = 1000
 const POLL_TIMEOUT_MS = 30000
@@ -94,6 +98,136 @@ function resolveStatus(
   return 'FAILED'
 }
 
+const STELLAR_ADDRESS = /^[GC][A-Z2-7]{55}$/
+
+/**
+ * Typed error thrown when a decoded `get_verifier_state` record fails
+ * validation. Callers can catch this to distinguish a malformed registry
+ * read from a transient RPC failure.
+ */
+export class VerifierStateError extends Error {
+  readonly field: string
+  readonly value: unknown
+
+  constructor(field: string, reason: string, value: unknown) {
+    super(`Invalid verifier state field '${field}': ${reason}`)
+    this.name = 'VerifierStateError'
+    this.field = field
+    this.value = value
+  }
+}
+
+/**
+ * Require a ledger/window field to be a non-negative integer, returning its
+ * canonical string form. Throws `VerifierStateError` when the field is
+ * missing, non-integral, negative, or non-finite.
+ */
+function requireNonNegativeInteger(value: unknown, field: string): string {
+  if (value === null || value === undefined) {
+    throw new VerifierStateError(field, 'must be a non-negative integer', value)
+  }
+  const n = Number(value)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+    throw new VerifierStateError(field, 'must be a non-negative integer', value)
+  }
+  return String(n)
+}
+
+/**
+ * Require a verifier slot to be a valid Stellar address or absent.
+ * Returns `null` for absent slots; throws `VerifierStateError` otherwise.
+ */
+function requireStellarAddressOrAbsent(value: unknown, field: string): string | null {
+  if (value === null || value === undefined) return null
+  const address = String(value)
+  if (!STELLAR_ADDRESS.test(address)) {
+    throw new VerifierStateError(field, 'must be a valid Stellar address or absent', value)
+  }
+  return address
+}
+
+function normalizeGrantor(input: RegisterProofInput): string | undefined {
+  const grantor = input.grantor?.trim()
+  if (!grantor) return undefined
+  if (input.tier === 'silent') {
+    throw new Error('Delegated registration is only available for Consistent Source and Public Seal proofs.')
+  }
+  if (!STELLAR_ADDRESS.test(grantor)) {
+    throw new Error('Grantor address must be a valid 56-character Stellar address (starting with G or C).')
+  }
+  if (grantor.toUpperCase() === input.publicKey.trim().toUpperCase()) {
+    throw new Error('Grantor cannot be your own wallet address. Use direct registration instead.')
+  }
+  return grantor
+}
+
+export function normalizeRegisterProofInput(input: RegisterProofInput): NormalizedRegisterProofInput {
+  return {
+    ...input,
+    grantor: normalizeGrantor(input),
+    videoHash: asHex32(input.videoHash, 'videoHash'),
+    metadataHash: asHex32(input.metadataHash, 'metadataHash'),
+    proofId: asHex32(input.proofId, 'proofId'),
+    silentWitness: input.silentWitness
+      ? {
+          publicInputs: asHexBytes(input.silentWitness.publicInputs, 'silentWitness.publicInputs'),
+          proof: asHexBytes(input.silentWitness.proof, 'silentWitness.proof'),
+        }
+      : undefined,
+  }
+}
+
+export function methodForTier(tier: IdentityTier, isDelegated = false): RegistryMethod {
+  if (tier === 'silent') return 'register_anonymous_verified'
+  if (tier === 'seal') {
+    return isDelegated ? 'register_seal_delegated' : 'register_seal'
+  }
+  return isDelegated ? 'register_source_delegated' : 'register_source'
+}
+
+export function argsForTier(input: NormalizedRegisterProofInput) {
+  const videoHash = scBytes32(input.videoHash)
+  const metadataHash = scBytes32(input.metadataHash)
+  const proofId = scBytes32(input.proofId)
+  const address = new Address(input.publicKey).toScVal()
+
+  if (input.tier === 'silent') {
+    if (!input.silentWitness) {
+      throw new Error('Silent Witness registration requires Noir proof artifacts.')
+    }
+
+    return [
+      videoHash,
+      metadataHash,
+      proofId,
+      scBytes(input.silentWitness.publicInputs),
+      scBytes(input.silentWitness.proof),
+    ]
+  }
+
+  if (input.grantor) {
+    const grantorAddress = new Address(input.grantor).toScVal()
+    // register_source_delegated(delegate, source, video_hash, metadata_hash, proof_id)
+    // register_seal_delegated(delegate, issuer, video_hash, metadata_hash, proof_id)
+    return [address, grantorAddress, videoHash, metadataHash, proofId]
+  }
+
+  return [address, videoHash, metadataHash, proofId]
+}
+
+export function buildRegisterProofOperation(
+  contractId: string,
+  input: RegisterProofInput,
+) {
+  const normalized = normalizeRegisterProofInput(input)
+  const isDelegated = Boolean(normalized.grantor && normalized.tier !== 'silent')
+  const contract = new Contract(contractId)
+  return contract.call(
+    methodForTier(normalized.tier, isDelegated),
+    ...argsForTier(normalized),
+  )
+}
+
 export async function registerProofOnStellar(
   input: RegisterProofInput,
   waitForConfirmation = true,
@@ -101,12 +235,11 @@ export async function registerProofOnStellar(
   const normalized = normalizeRegisterProofInput(input)
   const server = new rpc.Server(RPC_URL)
   const account = await server.getAccount(normalized.publicKey)
-  const contract = new Contract(normalized.contractId)
-  const operation = contract.call(methodForTier(normalized.tier), ...argsForTier(normalized))
+  const operation = buildRegisterProofOperation(input.contractId, input)
 
   const transaction = new TransactionBuilder(account, {
     fee: BASE_FEE,
-    networkPassphrase: NETWORK_PASSTHRASE,
+    networkPassphrase: NETWORK_PASSPHRASE,
   })
     .addOperation(operation)
     .setTimeout(90)
@@ -114,7 +247,7 @@ export async function registerProofOnStellar(
 
   const prepared = await server.prepareTransaction(transaction)
   const signed = await signTransaction(prepared.toXDR(), {
-    networkPassphrase: NETWORK_PASSTHRASE,
+    networkPassphrase: NETWORK_PASSPHRASE,
     address: normalized.publicKey,
   })
 
@@ -233,7 +366,7 @@ export async function getBatchProofStatuses(
   
   const transaction = new TransactionBuilder(account, {
     fee: BASE_FEE,
-    networkPassphrase: NETWORK_PASSTHRASE,
+    networkPassphrase: NETWORK_PASSPHRASE,
   })
     .addOperation(contract.call('get_proof_statuses', ...scProofIds))
     .setTimeout(30)
@@ -252,50 +385,6 @@ export async function getBatchProofStatuses(
 
   // returns array of status enum values mapped to numbers
   return native.map((val: unknown) => Number(val))
-}
-
-function normalizeRegisterProofInput(input: RegisterProofInput): NormalizedRegisterProofInput {
-  return {
-    ...input,
-    videoHash: asHex32(input.videoHash, 'videoHash'),
-    metadataHash: asHex32(input.metadataHash, 'metadataHash'),
-    proofId: asHex32(input.proofId, 'proofId'),
-    silentWitness: input.silentWitness
-      ? {
-          publicInputs: asHexBytes(input.silentWitness.publicInputs, 'silentWitness.publicInputs'),
-          proof: asHexBytes(input.silentWitness.proof, 'silentWitness.proof'),
-        }
-      : undefined,
-  }
-}
-
-function methodForTier(tier: IdentityTier): RegistryMethod {
-  if (tier === 'silent') return 'register_anonymous_verified'
-  if (tier === 'seal') return 'register_seal'
-  return 'register_source'
-}
-
-function argsForTier(input: NormalizedRegisterProofInput) {
-  const videoHash = scBytes32(input.videoHash)
-  const metadataHash = scBytes32(input.metadataHash)
-  const proofId = scBytes32(input.proofId)
-  const address = new Address(input.publicKey).toScVal()
-
-  if (input.tier === 'silent') {
-    if (!input.silentWitness) {
-      throw new Error('Silent Witness registration requires Noir proof artifacts.')
-    }
-
-    return [
-      videoHash,
-      metadataHash,
-      proofId,
-      scBytes(input.silentWitness.publicInputs),
-      scBytes(input.silentWitness.proof),
-    ]
-  }
-
-  return [address, videoHash, metadataHash, proofId]
 }
 
 export async function getProof(
@@ -381,57 +470,8 @@ export async function getIssuerRecord(
   if (!native) return null
 
   return {
-    address: native.address ?? issuer,
-    tier: Number(native.tier),
+    metadataHash: bytesToHex(native.metadata_hash),
     active: Boolean(native.active),
-    registeredAt: toUnixSeconds(native.registered_at),
-  }
-}
-
-/**
- * Read a dispute record from the registry by dispute ID.
- *
- * Simulation-only read following the pattern of `getProofHistoryCount`; no
- * signing is required. Resolves to `null` when the contract returns an
- * empty `Option` (no such dispute).
- */
-export async function getDispute(
-  contractId: string,
-  disputeId: string,
-  sourceAddress?: string,
-): Promise<ChainDisputeRecord | null> {
-  const source = requireReadSource(sourceAddress)
-
-  const server = new rpc.Server(RPC_URL)
-  const account = await server.getAccount(source)
-  const contract = new Contract(contractId)
-  const transaction = new TransactionBuilder(account, {
-    fee: BASE_FEE,
-    networkPassphrase: NETWORK_PASSPHRASE,
-  })
-    .addOperation(contract.call('get_dispute' satisfies RegistryMethod, scBytes32(asHex32(disputeId, 'disputeId'))))
-    .setTimeout(30)
-    .build()
-
-  const simulation = await server.simulateTransaction(transaction)
-  if (rpc.Api.isSimulationError(simulation)) {
-    throw new Error(simulation.error)
-  }
-  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
-    return null
-  }
-
-  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
-  if (native === null || native === undefined) return null
-
-  return {
-    disputeId: native.dispute_id?.toString?.() ?? String(native.dispute_id),
-    proofId: native.proof_id?.toString?.() ?? String(native.proof_id),
-    opener: native.opener ?? null,
-    reason: native.reason ?? '',
-    status: Number(native.status),
-    createdAt: native.created_at?.toString?.() ?? String(native.created_at),
-    resolvedAt: toUnixSeconds(native.resolved_at),
   }
 }
 
@@ -474,18 +514,73 @@ export async function getOpenDisputeCount(
   return Number(native)
 }
 
+/** Registration-domain bits mirrored from the registry contract's pause keys. */
+const PAUSE_DOMAIN_BITS = [1 << 0, 1 << 1, 1 << 2]
+
+/**
+ * Read the registration pause surface for the banner.
+ *
+ * The contract stores one bounded pause record per registration-domain bit;
+ * a record whose `expires_at` has already elapsed is not a pause, so "paused"
+ * is re-derived locally and a stale record is never shown as an active pause.
+ * Returns the latest expiry (epoch milliseconds) among active pauses.
+ */
+export async function getRegistrationPause(
+  contractId: string,
+  sourceAddress?: string,
+): Promise<{ paused: boolean; expiresAt: number | null }> {
+  const source = requireReadSource(sourceAddress)
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const nowMs = Date.now()
+
+  let paused = false
+  let expiresAt: number | null = null
+  for (const domain of PAUSE_DOMAIN_BITS) {
+    const transaction = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(contract.call('get_pause_state' satisfies RegistryMethod, scU32(domain)))
+      .setTimeout(30)
+      .build()
+
+    const simulation = await server.simulateTransaction(transaction)
+    if (rpc.Api.isSimulationError(simulation)) {
+      throw new Error(simulation.error)
+    }
+    if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+      continue
+    }
+    const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
+    if (native === null || native === undefined) continue
+
+    const expirySeconds = toUnixSeconds((native as Record<string, unknown>).expires_at)
+    if (expirySeconds === null) continue
+    const expiryMs = expirySeconds * 1000
+    if (expiryMs <= nowMs) continue
+
+    paused = true
+    if (expiresAt === null || expiryMs > expiresAt) expiresAt = expiryMs
+  }
+
+  return { paused, expiresAt }
+}
+
 // ---------------------------------------------------------------------------
 // Dispute Workflow (#contracts/DISPUTE.md)
 // ---------------------------------------------------------------------------
 
-export enum DisputeReason {
-  ContentError = 1,
-  MetadataError = 2,
-  TierMismatch = 3,
-  CredentialLapsed = 4,
-  PrivacyViolation = 5,
-  Other = 6,
-}
+export const DisputeReason = {
+  ContentError: 1,
+  MetadataError: 2,
+  TierMismatch: 3,
+  CredentialLapsed: 4,
+  PrivacyViolation: 5,
+  Other: 6,
+} as const
+export type DisputeReason = (typeof DisputeReason)[keyof typeof DisputeReason]
 
 export const DISPUTE_REASON_LABELS: Record<DisputeReason, string> = {
   [DisputeReason.ContentError]: 'Content error (tampered or invalid video/content)',
@@ -496,13 +591,14 @@ export const DISPUTE_REASON_LABELS: Record<DisputeReason, string> = {
   [DisputeReason.Other]: 'Other',
 }
 
-export enum DisputeStatus {
-  Open = 1,
-  Responded = 2,
-  Resolved = 3,
-  Dismissed = 4,
-  Superseded = 5,
-}
+export const DisputeStatus = {
+  Open: 1,
+  Responded: 2,
+  Resolved: 3,
+  Dismissed: 4,
+  Superseded: 5,
+} as const
+export type DisputeStatus = (typeof DisputeStatus)[keyof typeof DisputeStatus]
 
 export const DISPUTE_STATUS_LABELS: Record<DisputeStatus, string> = {
   [DisputeStatus.Open]: 'Open',
@@ -645,9 +741,6 @@ export async function openDispute(
     machine?.send({ type: 'TX_HASH_RECEIVED', hash })
 
     const txState = initialTxState(submitted.status)
-    if (submitted.status === 'SUCCESS') {
-      machine?.send({ type: 'CONFIRMED' })
-    }
 
     return {
       hash,
@@ -719,9 +812,6 @@ export async function respondDispute(
     machine?.send({ type: 'TX_HASH_RECEIVED', hash })
 
     const txState = initialTxState(submitted.status)
-    if (submitted.status === 'SUCCESS') {
-      machine?.send({ type: 'CONFIRMED' })
-    }
 
     return {
       hash,
@@ -733,47 +823,6 @@ export async function respondDispute(
     machine?.send({ type: 'FAILED', error: msg })
     throw error
   }
-}
-
-/**
- * Return the number of currently Open disputes for a given proof.
- */
-export async function getOpenDisputeCount(
-  contractId: string,
-  proofId: string,
-  sourceAddress?: string,
-): Promise<number> {
-  const source = sourceAddress || READONLY_SOURCE
-  if (!source) {
-    return 0
-  }
-
-  const server = new rpc.Server(RPC_URL)
-  const account = await server.getAccount(source)
-  const contract = new Contract(contractId)
-  const transaction = new TransactionBuilder(account, {
-    fee: BASE_FEE,
-    networkPassphrase: NETWORK_PASSPHRASE,
-  })
-    .addOperation(
-      contract.call(
-        'get_open_dispute_count' satisfies RegistryMethod,
-        scBytes32(asHex32(proofId, 'proofId')),
-      ),
-    )
-    .setTimeout(30)
-    .build()
-
-  const simulation = await server.simulateTransaction(transaction)
-  if (rpc.Api.isSimulationError(simulation)) {
-    throw new Error(simulation.error)
-  }
-  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
-    return 0
-  }
-
-  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : 0
-  return Number(native)
 }
 
 /**
@@ -829,6 +878,418 @@ export async function getDispute(
     responseCommitment: native.response_commitment ? bytesToHex(native.response_commitment) : null,
     resolvedAt: Number(native.resolved_at),
     supersededBy: native.superseded_by ? bytesToHex(native.superseded_by) : null,
+  }
+}
+
+
+export async function getProofHistory(
+  contractId: string,
+  proofId: string,
+  sourceAddress?: string,
+  limit = 256,
+): Promise<ProofHistoryResult> {
+  const source = sourceAddress || READONLY_SOURCE
+  if (!source) {
+    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
+  }
+
+  const count = await getProofHistoryCount(contractId, proofId, sourceAddress)
+  const cappedLimit = Math.min(limit, count)
+  const entries: ProofHistoryEntry[] = []
+
+  for (let seq = 1; seq <= cappedLimit; seq += 1) {
+    const entry = await getProofHistoryAt(contractId, proofId, sourceAddress, seq)
+    if (entry) {
+      entries.push(entry)
+    }
+  }
+
+  return { entries, count }
+}
+
+export async function getProofHistoryAt(
+  contractId: string,
+  proofId: string,
+  sourceAddress?: string,
+  seq = 1,
+): Promise<ProofHistoryEntry | null> {
+  const source = sourceAddress || READONLY_SOURCE
+  if (!source) {
+    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
+  }
+
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(
+      contract.call(
+        'get_proof_history_at' satisfies RegistryMethod,
+        scBytes32(asHex32(proofId, 'proofId')),
+        scU32(seq),
+      ),
+    )
+    .setTimeout(30)
+    .build()
+
+  const simulation = await server.simulateTransaction(transaction)
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new Error(simulation.error)
+  }
+  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+    return null
+  }
+
+  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
+  if (!native) return null
+
+  return {
+    action: Number(native.action) as ProofHistoryEntry['action'],
+    timestamp: native.timestamp?.toString?.() ?? String(native.timestamp),
+    actor: native.actor == null ? null : String(native.actor),
+    reasonCode: Number(native.reason_code),
+  }
+}
+
+export async function getProofHistoryCount(
+  contractId: string,
+  proofId: string,
+  sourceAddress?: string,
+): Promise<number> {
+  const source = sourceAddress || READONLY_SOURCE
+  if (!source) {
+    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
+  }
+
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(contract.call('get_proof_history_count' satisfies RegistryMethod, scBytes32(asHex32(proofId, 'proofId'))))
+    .setTimeout(30)
+    .build()
+
+  const simulation = await server.simulateTransaction(transaction)
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new Error(simulation.error)
+  }
+  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+    return 0
+  }
+
+  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : 0
+  return Number(native)
+}
+
+export async function verifyProof(
+  contractId: string,
+  publicKey: string,
+  proofId: string,
+  reasonCode: number,
+): Promise<RegisterProofResult> {
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(publicKey)
+  const contract = new Contract(contractId)
+  const operation = contract.call(
+    'verify_proof' satisfies RegistryMethod,
+    new Address(publicKey).toScVal(),
+    scBytes32(asHex32(proofId, 'proofId')),
+    scU32(reasonCode),
+  )
+
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(operation)
+    .setTimeout(90)
+    .build()
+
+  const prepared = await server.prepareTransaction(transaction)
+  const signed = await signTransaction(prepared.toXDR(), {
+    networkPassphrase: NETWORK_PASSPHRASE,
+    address: publicKey,
+  })
+
+  if (signed.error) {
+    throw new Error(signed.error.message)
+  }
+
+  const signedTransaction = TransactionBuilder.fromXDR(signed.signedTxXdr, NETWORK_PASSPHRASE)
+  const submitted = await server.sendTransaction(signedTransaction)
+
+  if ('errorResultXdr' in submitted && submitted.errorResultXdr) {
+    throw new Error(`Stellar RPC rejected the transaction: ${submitted.errorResultXdr}`)
+  }
+
+  return {
+    hash: submitted.hash,
+    status: submitted.status,
+    txState: initialTxState(submitted.status),
+  }
+}
+
+export async function expireProof(
+  contractId: string,
+  publicKey: string,
+  proofId: string,
+  reasonCode: number,
+): Promise<RegisterProofResult> {
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(publicKey)
+  const contract = new Contract(contractId)
+  const operation = contract.call(
+    'expire_proof' satisfies RegistryMethod,
+    new Address(publicKey).toScVal(),
+    scBytes32(asHex32(proofId, 'proofId')),
+    scU32(reasonCode),
+  )
+
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(operation)
+    .setTimeout(90)
+    .build()
+
+  const prepared = await server.prepareTransaction(transaction)
+  const signed = await signTransaction(prepared.toXDR(), {
+    networkPassphrase: NETWORK_PASSPHRASE,
+    address: publicKey,
+  })
+
+  if (signed.error) {
+    throw new Error(signed.error.message)
+  }
+
+  const signedTransaction = TransactionBuilder.fromXDR(signed.signedTxXdr, NETWORK_PASSPHRASE)
+  const submitted = await server.sendTransaction(signedTransaction)
+
+  if ('errorResultXdr' in submitted && submitted.errorResultXdr) {
+    throw new Error(`Stellar RPC rejected the transaction: ${submitted.errorResultXdr}`)
+  }
+
+  return {
+    hash: submitted.hash,
+    status: submitted.status,
+    txState: initialTxState(submitted.status),
+  }
+}
+
+export async function correctProof(
+  contractId: string,
+  publicKey: string,
+  proofId: string,
+  newMetadataHash: string,
+  reasonCode: number,
+): Promise<RegisterProofResult> {
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(publicKey)
+  const contract = new Contract(contractId)
+  const operation = contract.call(
+    'correct_proof' satisfies RegistryMethod,
+    new Address(publicKey).toScVal(),
+    scBytes32(asHex32(proofId, 'proofId')),
+    scBytes32(asHex32(newMetadataHash, 'newMetadataHash')),
+    scU32(reasonCode),
+  )
+
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(operation)
+    .setTimeout(90)
+    .build()
+
+  const prepared = await server.prepareTransaction(transaction)
+  const signed = await signTransaction(prepared.toXDR(), {
+    networkPassphrase: NETWORK_PASSPHRASE,
+    address: publicKey,
+  })
+
+  if (signed.error) {
+    throw new Error(signed.error.message)
+  }
+
+  const signedTransaction = TransactionBuilder.fromXDR(signed.signedTxXdr, NETWORK_PASSPHRASE)
+  const submitted = await server.sendTransaction(signedTransaction)
+
+  if ('errorResultXdr' in submitted && submitted.errorResultXdr) {
+    throw new Error(`Stellar RPC rejected the transaction: ${submitted.errorResultXdr}`)
+  }
+
+  return {
+    hash: submitted.hash,
+    status: submitted.status,
+    txState: initialTxState(submitted.status),
+  }
+}
+
+export async function getVerifierState(
+  contractId: string,
+  sourceAddress?: string,
+): Promise<ChainVerifierState | null> {
+  const source = sourceAddress || READONLY_SOURCE
+  if (!source) {
+    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
+  }
+
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(contract.call('get_verifier_state' satisfies RegistryMethod))
+    .setTimeout(30)
+    .build()
+
+  const simulation = await server.simulateTransaction(transaction)
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new Error(simulation.error)
+  }
+  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+    return null
+  }
+
+  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
+  if (!native) return null
+
+  // A restore-required simulation means the read could not be served from
+  // the current ledger state. Surface it as a distinct state instead of
+  // decoding partial data as if it were a normal read.
+  if (rpc.Api.isSimulationRestore(simulation)) {
+    return {
+      activeVerifier: null,
+      pendingVerifier: null,
+      previousVerifier: null,
+      activationLedger: '0',
+      overlapWindow: '0',
+      rollbackWindow: '0',
+      rollbackWindowEnd: '0',
+      restoreRequired: true,
+    }
+  }
+
+  return {
+    activeVerifier: requireStellarAddressOrAbsent(native.active_verifier, 'active_verifier'),
+    pendingVerifier: requireStellarAddressOrAbsent(native.pending_verifier, 'pending_verifier'),
+    previousVerifier: requireStellarAddressOrAbsent(native.previous_verifier, 'previous_verifier'),
+    activationLedger: requireNonNegativeInteger(native.activation_ledger, 'activation_ledger'),
+    overlapWindow: requireNonNegativeInteger(native.overlap_window, 'overlap_window'),
+    rollbackWindow: requireNonNegativeInteger(native.rollback_window, 'rollback_window'),
+    rollbackWindowEnd: requireNonNegativeInteger(native.rollback_window_end, 'rollback_window_end'),
+    restoreRequired: false,
+  }
+}
+
+/**
+ * Check whether a delegation from `grantor` to `delegate` is currently active
+ * for the requested `scope` bitmask.
+ *
+ * Calls `is_delegation_active(grantor, delegate, scope)` on the contract.
+ * Returns `false` rather than throwing on missing/expired/wrong-scope delegations.
+ */
+export async function isDelegationActive(
+  contractId: string,
+  grantor: string,
+  delegate: string,
+  scope: number,
+  sourceAddress?: string,
+): Promise<boolean> {
+  const source = sourceAddress || delegate || READONLY_SOURCE
+  if (!source) {
+    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
+  }
+
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(
+      contract.call(
+        'is_delegation_active' satisfies RegistryMethod,
+        new Address(grantor).toScVal(),
+        new Address(delegate).toScVal(),
+        scU32(scope),
+      ),
+    )
+    .setTimeout(30)
+    .build()
+
+  const simulation = await server.simulateTransaction(transaction)
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new Error(simulation.error)
+  }
+  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+    return false
+  }
+
+  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
+  return Boolean(native)
+}
+
+/**
+ * Read the stored `DelegationRecord` from `grantor` to `delegate`, if any.
+ * Returns `null` if no delegation is recorded.
+ */
+export async function getDelegation(
+  contractId: string,
+  grantor: string,
+  delegate: string,
+  sourceAddress?: string,
+): Promise<DelegationRecord | null> {
+  const source = sourceAddress || delegate || READONLY_SOURCE
+  if (!source) {
+    throw new Error('Set VITE_STELLAR_READONLY_SOURCE or connect a wallet for on-chain verification.')
+  }
+
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const transaction = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(
+      contract.call(
+        'get_delegation' satisfies RegistryMethod,
+        new Address(grantor).toScVal(),
+        new Address(delegate).toScVal(),
+      ),
+    )
+    .setTimeout(30)
+    .build()
+
+  const simulation = await server.simulateTransaction(transaction)
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new Error(simulation.error)
+  }
+  if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+    return null
+  }
+
+  const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
+  if (!native) return null
+
+  return {
+    grantor: String(native.grantor),
+    delegate: String(native.delegate),
+    scope: Number(native.scope),
+    grantedAt: Number(native.granted_at),
+    expiresAt: Number(native.expires_at),
   }
 }
 

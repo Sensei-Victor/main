@@ -11,7 +11,8 @@
  *
  * Privacy notes:
  *   - `networkMismatch` contains only human-readable network names (e.g.
- *     "Mainnet", "Testnet"); wallet addresses, private keys, and proof bytes
+ *     "Mainnet", "Testnet") or a labelled, bounded custom-network preview for
+ *     unrecognised passphrases; wallet addresses, private keys, and proof bytes
  *     are never included in the mismatch message.
  *   - The watcher is stopped on unmount and on disconnect.
  */

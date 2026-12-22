@@ -323,3 +323,24 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', buffer)
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 }
+
+/**
+ * runOfflineVerification — portal entry point for local-only verification.
+ *
+ * Adapts verifyOffline into `{ ok, videoHash, message, code, chainChecked }`.
+ * `ok` means only that the local checks passed: on-chain and registry status
+ * were never queried (`chainChecked: false`), so it is never a confirmed result.
+ */
+export async function runOfflineVerification(
+  file: File,
+  options?: { signal?: AbortSignal; extractor?: MetadataExtractor },
+): Promise<{ ok: boolean; videoHash: string; message: string; code: string | null; chainChecked: false }> {
+  const result = await verifyOffline(file, options)
+  return {
+    ok: result.outcome === 'verified-local',
+    videoHash: result.fileHash,
+    message: result.message,
+    code: result.errorCode,
+    chainChecked: false,
+  }
+}

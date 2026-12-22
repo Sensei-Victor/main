@@ -19,11 +19,12 @@ ENV VITE_API_BASE=$VITE_API_BASE \
     VITE_STELLAR_READONLY_SOURCE=$VITE_STELLAR_READONLY_SOURCE \
     VITE_HARPOCRATES_REGISTRY_ID=$VITE_HARPOCRATES_REGISTRY_ID
 
-RUN npm run build
+RUN npm run build \
+    && node scripts/render-nginx-conf.mjs nginx.conf /app/nginx.conf.rendered
 
 FROM nginx:1.27-alpine
 
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/nginx.conf.rendered /etc/nginx/conf.d/default.conf
 COPY --from=build --chown=nginx:nginx /app/dist /usr/share/nginx/html
 
 # Configure nginx to run as unprivileged non-root user (nginx: UID/GID 101):

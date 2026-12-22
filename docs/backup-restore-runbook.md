@@ -33,12 +33,22 @@ The backup captures the following artifacts:
 
 Backups are encrypted using **GPG AES256** with the following modes:
 
-1. **GPG recipient** (recommended): Use `--gpg-recipient <key-id>` to encrypt
-   to a specific GPG public key.
-2. **Symmetric key**: Use `--encryption-key <base64-key>` for password-based
-   AES256 encryption.
-3. **Auto-generated key**: If no key is provided, a random key is generated and
-   printed. The operator must save this key securely.
+1. **GPG recipient** (recommended): Use `--gpg-recipient <key-id>` (or
+   `GPG_RECIPIENT`) to encrypt to a specific GPG public key.
+2. **Symmetric key file**: Use `--encryption-key-file <path>` (or
+   `BACKUP_ENCRYPTION_KEY_FILE`) for password-based AES256 encryption. gpg
+   reads the passphrase from the first line of the file, so the key never
+   appears in process listings or shell history. Keep the file mode `0600`.
+3. **Symmetric key from the environment**: `BACKUP_ENCRYPTION_KEY` is still
+   supported. The `--encryption-key <key>` flag still works but is deprecated
+   and prints a warning, because the key is visible to other local users via
+   `ps`.
+
+The script **fails closed**: if none of the above is configured it exits
+non-zero before copying or archiving anything. Configuring both
+`BACKUP_ENCRYPTION_KEY` and a key file is also rejected. Earlier versions
+generated a random key and printed it to stderr (and therefore CI logs); that
+fallback has been removed.
 
 ### Key Recovery Boundaries
 
@@ -50,8 +60,9 @@ Backups are encrypted using **GPG AES256** with the following modes:
 ## Retention Policy
 
 - Default retention: **90 days**
-- Configurable via `--retention-days <N>` or `RETENTION_DAYS` environment variable
+- Configurable via `--retention-days <N>` or `RETENTION_DAYS` environment variable (must be a positive integer, e.g., `1`, `7`, `90`)
 - Old backups are automatically pruned based on file modification time
+- The newest encrypted backup (`.gpg`) is always preserved regardless of age
 - CI drill backups are retained for 7 days by default
 
 ## Backup Procedure
@@ -65,14 +76,17 @@ Backups are encrypted using **GPG AES256** with the following modes:
   --retention-days 90 \
   --gpg-recipient "admin@harpocrates"
 
-# With symmetric key
+# With a symmetric key file (recommended for symmetric mode)
+./scripts/backup.sh \
+  --output-dir /path/to/backups \
+  --encryption-key-file /secure/path/backup.key
+
+# With a symmetric key from the environment
 BACKUP_ENCRYPTION_KEY="your-base64-key" \
   ./scripts/backup.sh \
   --output-dir /path/to/backups
 
-# With auto-generated key
-./scripts/backup.sh --output-dir /path/to/backups
-# !! SAVE THE GENERATED KEY !!
+# With no encryption material the script exits non-zero and writes nothing
 ```
 
 ### Automated Backup (CI)

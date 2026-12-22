@@ -188,13 +188,35 @@ automatically.
 
 ## Injecting origins into the nginx header (Docker / CI)
 
-The `nginx.conf` header uses `$VITE_API_BASE` and `$VITE_STELLAR_RPC_URL`
-as shell-style placeholders. They are resolved by `envsubst` before nginx
-starts.
+`nginx.conf` mirrors `buildNginxCspTemplate()` from `src/csp.ts` in the `server`
+block and all five `location` blocks, using `$VITE_API_BASE` and
+`$VITE_STELLAR_RPC_URL` placeholders in `connect-src` instead of broad `https:`
+or `wss:` wildcards.
 
-### Option A — envsubst in the Docker entrypoint
+### Default — Docker build-stage rendering (`frontend/Dockerfile`)
 
-Add an `envsubst` pass to the Dockerfile after copying the static build:
+`frontend/Dockerfile` renders `nginx.conf` from the same `VITE_API_BASE` and
+`VITE_STELLAR_RPC_URL` build arguments used by Vite:
+
+```dockerfile
+RUN npm run build \
+    && node scripts/render-nginx-conf.mjs nginx.conf /app/nginx.conf.rendered
+
+FROM nginx:1.27-alpine
+
+COPY --from=build /app/nginx.conf.rendered /etc/nginx/conf.d/default.conf
+```
+
+`scripts/render-nginx-conf.mjs` (matching `renderNginxCspConfig()` in
+`src/csp.ts`) extracts only the `scheme://host[:port]` origin from each input,
+rejects non-HTTP(S) or broad scheme values, and falls back to
+`http://127.0.0.1:5050` and `https://soroban-testnet.stellar.org` when the build
+arguments are omitted.
+
+### Option A — envsubst in a custom Docker entrypoint
+
+If you prefer runtime substitution instead of build-time rendering, mount or
+copy `nginx.conf` to `/etc/nginx/templates/default.conf.template`:
 
 ```dockerfile
 FROM nginx:1.27-alpine
@@ -211,8 +233,7 @@ COPY --from=build /app/dist /usr/share/nginx/html
 
 The official `nginx` image processes files in `/etc/nginx/templates/` with
 `envsubst` and writes the output to `/etc/nginx/conf.d/` before nginx starts.
-Rename `nginx.conf` → `default.conf.template` in the templates directory and
-no further scripting is required.
+Ensure the supplied values are normalized origins (`scheme://host[:port]`).
 
 ### Option B — envsubst in CI before building the image
 
@@ -236,13 +257,16 @@ to avoid accidentally replacing nginx `$uri` / `$host` variables.
 ## Updating the policy
 
 1. Edit `src/csp.ts` — change directives in `buildCsp()`.
-2. Update the `add_header Content-Security-Policy` line in `nginx.conf` to
-   match.
+2. Update the `add_header Content-Security-Policy` line in `nginx.conf` across
+   the `server` block and every `location` block to match
+   `buildNginxCspTemplate()`.
 3. Update the `<meta>` tag `content` attribute in `index.html` to match (omit
    `frame-ancestors`).
 4. Update this document.
-5. Run `npm test` — the snapshot tests in `src/csp.test.ts` will catch any
-   drift between the three surfaces.
+5. Run `npm test` — `checkNginxSecurityHeaderDrift()` in `src/csp.test.ts` and
+   the header checks in `src/nginxCachePolicy.test.ts` fail if `nginx.conf`
+   diverges from `src/csp.ts` or if any `location` block drifts from the shared
+   security header set.
 
 ---
 

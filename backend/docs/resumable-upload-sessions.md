@@ -75,6 +75,21 @@ Response (`200 OK`):
 - Optional header `X-Chunk-Sha256`: expected SHA-256 hex digest of the chunk plaintext (verified before persisting)
 - Auth headers as above for owned sessions
 
+Response (`200 OK`):
+
+```json
+{
+  "ok": true,
+  "chunkIndex": 0,
+  "bytes": 65536,
+  "sha256": "<64-char lowercase hex>",
+  "totalBytes": 65536,
+  "encrypted": true
+}
+```
+
+Chunk indexes must satisfy `0 <= chunk_index < max_chunks` (default `10000`). Indexes at or beyond the session maximum are rejected with `400 INVALID_CHUNK_INDEX` before any chunk or manifest write occurs.
+
 ### Commit Session
 
 `POST /api/stego/upload-session/<session_id>/commit`

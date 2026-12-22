@@ -4,6 +4,11 @@ services:
       context: ./backend
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
     env_file:
       - ./backend/.env
     ports:
@@ -19,6 +24,13 @@ services:
       context: ./frontend
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /var/cache/nginx:rw,noexec,nosuid,size=64m
+      - /var/run:rw,noexec,nosuid,size=16m
     ports:
       - "8080:8080"
     healthcheck:

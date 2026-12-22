@@ -12,7 +12,6 @@ from register_auth import ScopedKey, parse_scoped_keys
 @dataclass(frozen=True)
 class AppConfig:
     app_env: str
-
     def redacted_summary(self) -> dict[str, Any]:
         """Return a dict representation of the config where secret fields are redacted.
         Secret fields (API keys, endpoints, tokens) are replaced with a boolean indicating
@@ -31,7 +30,6 @@ class AppConfig:
             if field in raw:
                 raw[field] = raw[field] is not None
         return raw
-
     cors_origins: list[str]
     max_content_length: int
     max_video_bytes: int
@@ -45,6 +43,7 @@ class AppConfig:
     ratelimit_embed: str
     ratelimit_extract: str
     ratelimit_silent_witness: str
+    ratelimit_aggregate_proof: str
     ratelimit_register: str
     ratelimit_upload_session: str
     ratelimit_upload_chunk: str
@@ -78,6 +77,9 @@ class AppConfig:
     stego_memory_limit_bytes: int = 536_870_912
     stego_cpu_limit_seconds: int = 60
     stego_pool_max_workers: int = 4
+    max_batch_size: int = 100
+    # Noir proof generation timeout
+    noir_proof_timeout_seconds: int = 180
     # External evidence fetch safety bounds
     external_fetch_connect_timeout_seconds: float = 5.0
     external_fetch_read_timeout_seconds: float = 10.0
@@ -85,14 +87,29 @@ class AppConfig:
     # Owner-scoped credentials: each key may only register its own sourceAddress.
     register_scoped_keys: tuple[ScopedKey, ...] = ()
     job_file_ttl_seconds: int = 86_400
+    # Processing deadlines; 0 disables each one (the default, today's behaviour).
+    job_queue_ttl_seconds: int = 0
+    job_execution_timeout_seconds: int = 0
     retention_blob_gc_enabled: bool = False
     retention_unreferenced_blobs_enabled: bool = False
     retention_dry_run: bool = False
+    # None falls back to MAX_VIDEO_BYTES; zero allows no file payload.
+    upload_max_bytes: int | None = None
+    # Per-tenant temporary upload storage budget in bytes (None = unlimited).
+    # This limits the total temporary disk space a single tenant can reserve
+    # for in-flight uploads.
+    upload_temp_budget_bytes: int | None = None
     # Index rebuild dry-run: build a temporary projection and report diffs only.
     index_rebuild_dry_run_enabled: bool = False
     index_rebuild_dry_run_max_events: int = 100_000
+    # Public receipt signing-key history: bounded number of entries served by the
+    # read-only key-history endpoint. Public keys only; never private material.
+    receipt_key_history_max_entries: int = 100
+
     registration_reconcile_state_dir: str = ""
     stellar_network_passphrase: str = ""
+    upload_session_ttl_seconds: int = 3600
+
 
 
 def load_config() -> AppConfig:
@@ -132,6 +149,7 @@ def load_config() -> AppConfig:
         ratelimit_embed=_str_env("RATELIMIT_EMBED") or "30 per minute",
         ratelimit_extract=_str_env("RATELIMIT_EXTRACT") or "30 per minute",
         ratelimit_silent_witness=_str_env("RATELIMIT_SILENT_WITNESS") or "20 per minute",
+        ratelimit_aggregate_proof=_str_env("RATELIMIT_AGGREGATE_PROOF") or "10 per minute",
         ratelimit_register=_str_env("RATELIMIT_REGISTER") or "30 per minute",
         ratelimit_upload_session=_str_env("RATELIMIT_UPLOAD_SESSION") or "60 per minute",
         ratelimit_upload_chunk=_str_env("RATELIMIT_UPLOAD_CHUNK") or "240 per minute",
@@ -156,30 +174,62 @@ def load_config() -> AppConfig:
         retention_classes={"default": 30, "short": 7, "long": 365},
         max_concurrent_requests=_int_env("MAX_CONCURRENT_REQUESTS", 50),
         max_queue_size=_int_env("MAX_QUEUE_SIZE", 100),
+        max_batch_size=_int_env("MAX_BATCH_SIZE", 100),
         max_concurrent_per_identity=_int_env("MAX_CONCURRENT_PER_IDENTITY", 5),
         admission_timeout_seconds=_float_env("ADMISSION_TIMEOUT_SECONDS", 5.0),
         verifier_cache_max_size=_int_env("VERIFIER_CACHE_MAX_SIZE", 10000),
         verifier_cache_positive_ttl_seconds=_float_env("VERIFIER_CACHE_POSITIVE_TTL_SECONDS", 86400.0),
         verifier_cache_negative_ttl_seconds=_float_env("VERIFIER_CACHE_NEGATIVE_TTL_SECONDS", 300.0),
-        stego_memory_limit_bytes=_int_env("STEGO_MEMORY_LIMIT_BYTES", 536_870_912),
-        stego_cpu_limit_seconds=_int_env("STEGO_CPU_LIMIT_SECONDS", 60),
-        stego_pool_max_workers=_int_env("STEGO_POOL_MAX_WORKERS", 4),
+        stego_memory_limit_bytes=_bounded_int_env(
+            "STEGO_MEMORY_LIMIT_BYTES",
+            STEGO_MEMORY_LIMIT_BYTES_DEFAULT,
+            min_value=STEGO_MEMORY_LIMIT_BYTES_MIN,
+            max_value=STEGO_MEMORY_LIMIT_BYTES_MAX,
+        ),
+        stego_cpu_limit_seconds=_bounded_int_env(
+            "STEGO_CPU_LIMIT_SECONDS",
+            STEGO_CPU_LIMIT_SECONDS_DEFAULT,
+            min_value=STEGO_CPU_LIMIT_SECONDS_MIN,
+            max_value=STEGO_CPU_LIMIT_SECONDS_MAX,
+        ),
+        stego_pool_max_workers=_bounded_int_env(
+            "STEGO_POOL_MAX_WORKERS",
+            STEGO_POOL_MAX_WORKERS_DEFAULT,
+            min_value=STEGO_POOL_MAX_WORKERS_MIN,
+            max_value=STEGO_POOL_MAX_WORKERS_MAX,
+        ),
+        noir_proof_timeout_seconds=_bounded_int_env(
+            "NOIR_PROOF_TIMEOUT_SECONDS",
+            NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT,
+            min_value=NOIR_PROOF_TIMEOUT_SECONDS_MIN,
+            max_value=NOIR_PROOF_TIMEOUT_SECONDS_MAX,
+        ),
         external_fetch_connect_timeout_seconds=_float_env("EXTERNAL_FETCH_CONNECT_TIMEOUT_SECONDS", 5.0),
         external_fetch_read_timeout_seconds=_float_env("EXTERNAL_FETCH_READ_TIMEOUT_SECONDS", 10.0),
         external_fetch_max_response_bytes=_int_env("EXTERNAL_FETCH_MAX_RESPONSE_BYTES", 65_536),
         register_scoped_keys=parse_scoped_keys(_str_env("REGISTER_SCOPED_KEYS")),
         job_file_ttl_seconds=_job_file_ttl_env(),
+        job_queue_ttl_seconds=_job_file_ttl_env(
+            "HARPOCRATES_JOB_QUEUE_TTL_SECONDS", JOB_QUEUE_TTL_SECONDS_DEFAULT
+        ),
+        job_execution_timeout_seconds=_job_file_ttl_env(
+            "HARPOCRATES_JOB_EXECUTION_TIMEOUT_SECONDS", JOB_EXECUTION_TIMEOUT_SECONDS_DEFAULT
+        ),
         retention_blob_gc_enabled=_blob_gc_enabled_env(),
         retention_unreferenced_blobs_enabled=_blob_gc_enabled_env(),
         retention_dry_run=_bool_env("HARPOCRATES_RETENTION_DRY_RUN", False),
-        index_rebuild_dry_run_enabled=_bool_env("INDEX_REBUILD_DRY_RUN_ENABLED", False),
-        index_rebuild_dry_run_max_events=_int_env("INDEX_REBUILD_DRY_RUN_MAX_EVENTS", 100_000),
+        upload_max_bytes=_optional_nonnegative_int_env("UPLOAD_MAX_BYTES"),
         registration_reconcile_state_dir=_str_env("HARPOCRATES_REGISTRATION_RECONCILE_DIR") or "",
         stellar_network_passphrase=(
             _str_env("STELLAR_NETWORK_PASSPHRASE")
             or _str_env("HARPOCRATES_NETWORK_PASSPHRASE")
             or ""
         ),
+        upload_temp_budget_bytes=_optional_nonnegative_int_env("UPLOAD_TEMP_BUDGET_BYTES"),
+        index_rebuild_dry_run_enabled=_bool_env("INDEX_REBUILD_DRY_RUN_ENABLED", False),
+        index_rebuild_dry_run_max_events=_int_env("INDEX_REBUILD_DRY_RUN_MAX_EVENTS", 100_000),
+        receipt_key_history_max_entries=_int_env("RECEIPT_KEY_HISTORY_MAX_ENTRIES", 100),
+        upload_session_ttl_seconds=_upload_session_ttl_env(),
     )
 
 
@@ -212,6 +262,51 @@ def _optional_nonnegative_int_env(name: str) -> int | None:
         raise RuntimeError(f"{name} must be a non-negative integer") from exc
     if parsed < 0:
         raise RuntimeError(f"{name} must be a non-negative integer")
+    return parsed
+
+
+STEGO_MEMORY_LIMIT_BYTES_DEFAULT = 536_870_912
+STEGO_MEMORY_LIMIT_BYTES_MIN = 16_777_216
+STEGO_MEMORY_LIMIT_BYTES_MAX = 17_179_869_184
+
+STEGO_CPU_LIMIT_SECONDS_DEFAULT = 60
+STEGO_CPU_LIMIT_SECONDS_MIN = 1
+STEGO_CPU_LIMIT_SECONDS_MAX = 3600
+
+STEGO_POOL_MAX_WORKERS_DEFAULT = 4
+STEGO_POOL_MAX_WORKERS_MIN = 1
+STEGO_POOL_MAX_WORKERS_MAX = 64
+
+NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT = 180
+NOIR_PROOF_TIMEOUT_SECONDS_MIN = 1
+NOIR_PROOF_TIMEOUT_SECONDS_MAX = 3600
+
+
+def _bounded_int_env(
+    name: str,
+    default: int,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int:
+    """Parse an integer environment variable within [min_value, max_value].
+
+    Raises RuntimeError naming only the variable (never its raw value) when
+    malformed or out of range.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(
+            f"{name} must be an integer between {min_value} and {max_value}"
+        ) from exc
+    if parsed < min_value or parsed > max_value:
+        raise RuntimeError(
+            f"{name} must be between {min_value} and {max_value}"
+        )
     return parsed
 
 
@@ -285,4 +380,95 @@ def _float_env(name: str, default: float) -> float:
     return parsed
 
 
-def _s
+def _sample_ratio_env(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be between 0 and 1") from exc
+    if not 0.0 <= parsed <= 1.0:
+        raise RuntimeError(f"{name} must be between 0 and 1")
+    return parsed
+
+
+# Retention worker batch bounds. The upper bound must match
+# db.RETENTION_BATCH_MAX_SIZE, which clamps the value again at the SQL layer.
+RETENTION_BATCH_SIZE_DEFAULT = 100
+RETENTION_BATCH_SIZE_MAX = 5000
+
+
+def _retention_batch_size_env(name: str = "HARPOCRATES_RETENTION_BATCH_SIZE", default: int = RETENTION_BATCH_SIZE_DEFAULT) -> int:
+    """Load HARPOCRATES_RETENTION_BATCH_SIZE clamped to the 1..5000 range."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    return max(1, min(parsed, RETENTION_BATCH_SIZE_MAX))
+
+
+JOB_FILE_TTL_SECONDS_DEFAULT = 86_400
+# Queue expiry (time a job may wait as ``pending``) and execution timeout (time a
+# leased job may run) are separate limits. 0 disables a limit.
+JOB_QUEUE_TTL_SECONDS_DEFAULT = 0
+JOB_EXECUTION_TIMEOUT_SECONDS_DEFAULT = 0
+
+
+def _job_file_ttl_env(
+    name: str = "HARPOCRATES_JOB_FILE_TTL_SECONDS",
+    default: int = JOB_FILE_TTL_SECONDS_DEFAULT,
+) -> int:
+    """Load a non-negative integer seconds setting.
+
+    Defaults to HARPOCRATES_JOB_FILE_TTL_SECONDS (24h = 86400s); also used for
+    HARPOCRATES_JOB_QUEUE_TTL_SECONDS and HARPOCRATES_JOB_EXECUTION_TIMEOUT_SECONDS.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if parsed < 0:
+        raise RuntimeError(f"{name} must be non-negative")
+    return parsed
+
+
+def _blob_gc_enabled_env() -> bool:
+    """Return whether blob garbage collection is enabled in retention worker."""
+    for var in (
+        "RETENTION_BLOB_GC_ENABLED",
+        "HARPOCRATES_RETENTION_BLOB_GC_ENABLED",
+        "RETENTION_UNREFERENCED_BLOBS_ENABLED",
+        "HARPOCRATES_RETENTION_UNREFERENCED_BLOBS_ENABLED",
+    ):
+        val = os.getenv(var)
+        if val is not None:
+            return val.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+UPLOAD_SESSION_TTL_SECONDS_DEFAULT = 3600
+
+
+def _upload_session_ttl_env(
+    name: str = "UPLOAD_SESSION_TTL_SECONDS",
+    default: int = UPLOAD_SESSION_TTL_SECONDS_DEFAULT,
+) -> int:
+    """Load UPLOAD_SESSION_TTL_SECONDS (or HARPOCRATES_UPLOAD_SESSION_TTL_SECONDS)."""
+    raw = os.getenv(name) or os.getenv("HARPOCRATES_UPLOAD_SESSION_TTL_SECONDS")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer") from exc
+    if parsed < 0:
+        raise RuntimeError(f"{name} must be non-negative")
+    return parsed
+

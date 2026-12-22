@@ -32,42 +32,54 @@ describe('useOpenDisputeCount', () => {
       useOpenDisputeCount({ proofId: PROOF_ID, sourceAddress: SOURCE, contractId: CONTRACT_ID }),
     )
 
-    expect(result.current).toBeNull()
-    await waitFor(() => expect(result.current).toBe(2))
+    expect(result.current).toEqual({ status: 'loading' })
+    await waitFor(() => expect(result.current).toEqual({ status: 'known', count: 2 }))
     expect(mockedGetOpenDisputeCount).toHaveBeenCalledWith(CONTRACT_ID, PROOF_ID, SOURCE)
   })
 
-  it('returns null and logs a scrubbed warning when the RPC read fails', async () => {
+  it('returns unavailable and logs a scrubbed warning when the RPC read fails', async () => {
     mockedGetOpenDisputeCount.mockRejectedValue(new TypeError(`simulation failed for ${PROOF_ID}`))
 
     const { result } = renderHook(() =>
       useOpenDisputeCount({ proofId: PROOF_ID, contractId: CONTRACT_ID }),
     )
 
-    await waitFor(() => expect(warnSpy).toHaveBeenCalled())
-    expect(result.current).toBeNull()
+    await waitFor(() => expect(result.current).toEqual({ status: 'unavailable' }))
+    expect(warnSpy).toHaveBeenCalled()
     const logged = JSON.stringify(warnSpy.mock.calls)
     expect(logged).toContain('provenance.dispute_count_unavailable')
     expect(logged).toContain('TypeError')
     expect(logged).not.toContain(PROOF_ID)
   })
 
-  it('returns null when the registry gives no usable answer', async () => {
+  it('returns unavailable when the registry gives no usable answer', async () => {
     mockedGetOpenDisputeCount.mockResolvedValue(null)
 
     const { result } = renderHook(() =>
       useOpenDisputeCount({ proofId: PROOF_ID, contractId: CONTRACT_ID }),
     )
 
-    await waitFor(() => expect(mockedGetOpenDisputeCount).toHaveBeenCalled())
-    expect(result.current).toBeNull()
+    expect(result.current).toEqual({ status: 'loading' })
+    await waitFor(() => expect(result.current).toEqual({ status: 'unavailable' }))
+  })
+
+  it('returns a known zero, distinct from unavailable', async () => {
+    mockedGetOpenDisputeCount.mockResolvedValue(0)
+
+    const { result } = renderHook(() =>
+      useOpenDisputeCount({ proofId: PROOF_ID, contractId: CONTRACT_ID }),
+    )
+
+    await waitFor(() => expect(result.current).toEqual({ status: 'known', count: 0 }))
   })
 
   it('does not query without a proof id or contract id', () => {
-    renderHook(() => useOpenDisputeCount({ proofId: null, contractId: CONTRACT_ID }))
-    renderHook(() => useOpenDisputeCount({ proofId: PROOF_ID, contractId: '' }))
+    const noProof = renderHook(() => useOpenDisputeCount({ proofId: null, contractId: CONTRACT_ID }))
+    const noContract = renderHook(() => useOpenDisputeCount({ proofId: PROOF_ID, contractId: '' }))
 
     expect(mockedGetOpenDisputeCount).not.toHaveBeenCalled()
+    expect(noProof.result.current).toEqual({ status: 'loading' })
+    expect(noContract.result.current).toEqual({ status: 'loading' })
   })
 
   it('drops a stale answer when the proof changes', async () => {
@@ -77,10 +89,10 @@ describe('useOpenDisputeCount', () => {
       ({ proofId }) => useOpenDisputeCount({ proofId, contractId: CONTRACT_ID }),
       { initialProps: { proofId: PROOF_ID } },
     )
-    await waitFor(() => expect(result.current).toBe(5))
+    await waitFor(() => expect(result.current).toEqual({ status: 'known', count: 5 }))
 
     rerender({ proofId: 'e'.repeat(64) })
-    expect(result.current).toBeNull()
-    await waitFor(() => expect(result.current).toBe(0))
+    expect(result.current).toEqual({ status: 'loading' })
+    await waitFor(() => expect(result.current).toEqual({ status: 'known', count: 0 }))
   })
 })

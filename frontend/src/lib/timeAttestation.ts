@@ -2,7 +2,7 @@
  * timeAttestation — typed helpers for on-chain timestamp claims.
  *
  * The Harpocrates registry contract stores a timestamp claim with a
- * `sources` bitflag field (see `contracts/TIMESTAMP_CLAIMS.MD`). This module
+ * `sources` bitflag field (see `contracts/TIMESTAMP_CLAIMS.md`). This module
  * decodes those flags into a stable, typed JS shape so the frontend can
  * reason about which timestamp sources back a given proof.
  */
@@ -28,14 +28,18 @@ export const TIMESTAMP_SOURCE_RFC3161 = 0x04
 /**
  * Decode the contract's `sources` bitflag into a typed object.
  *
- * Unknown bits are ignored. A non-finite or negative input decodes to all
- * `false` so callers always get a stable shape.
+ * The contract returns `sources` as a u32, so only a non-negative integer is
+ * a valid mask. Unknown bits (outside `0x07`) are ignored. Anything else
+ * (negative, non-finite, or non-integer such as `3.7`) is invalid and
+ * decodes to all `false`, so callers always get a stable shape and a
+ * malformed value never claims a source. Fractional input is rejected rather
+ * than truncated: `3.7` is not a mask the contract can produce.
  */
 export function decodeTimestampSources(sources: number): TimestampSources {
-  if (typeof sources !== 'number' || !Number.isFinite(sources) || sources < 0) {
+  if (typeof sources !== 'number' || !Number.isInteger(sources) || sources < 0) {
     return { stellar: false, claimed: false, rfc3161: false }
   }
-  const flags = Math.trunc(sources)
+  const flags = sources
   return {
     stellar: (flags & TIMESTAMP_SOURCE_STELLAR) === TIMESTAMP_SOURCE_STELLAR,
     claimed: (flags & TIMESTAMP_SOURCE_CLAIMED) === TIMESTAMP_SOURCE_CLAIMED,

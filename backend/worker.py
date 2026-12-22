@@ -2,14 +2,18 @@ import logging
 import time
 import os
 import re
+from datetime import datetime, timezone
 from logging_utils import log_structured
 import threading
 import traceback
 from pathlib import Path
 
 from db import (
+    DEADLINE_EXCEEDED_REASON,
     DEFAULT_HEARTBEAT_STALE_SECONDS,
+    DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT,
     STALE_HEARTBEAT_REASON,
+    _parse_iso_utc,
     lease_job,
     heartbeat_job,
     get_job_heartbeat_state,
@@ -17,6 +21,11 @@ from db import (
     report_job_progress,
     complete_job,
     fail_job,
+    mark_job_cancelled,
+    is_job_cancelled,
+    expire_queued_jobs,
+    time_out_job,
+    release_job_writer,
     insert_proof_event,
     init_db,
     database_url,
@@ -24,16 +33,19 @@ from db import (
     update_tx_status,
 )
 from envelope import canonical_metadata_hash
-from stego import StegoLimitExceededError, embed_metadata, extract_metadata, sha256_file
-from noir import generate_silent_witness
-from app import safe_filename, redact_metadata
+from stego import configure_stego_limits, embed_metadata, extract_metadata, sha256_file
+from noir import configure_noir_timeout, generate_silent_witness
 from app import normalize_filename, redact_metadata
 from config import load_config
 
 from storage import get_job_input_path, get_job_output_path, sweep_job_files
 from tx_verification import verify_transaction_status
+from registration_reconcile import (
+    default_min_confirmations,
+    process_verify_tx_job,
+    reconcile_pending_registrations,
+)
 from tracing import traced_job
-from registration_reconcile import process_verify_tx_job, reconcile_pending_registrations, default_min_confirmations
 from chain_indexer import run_indexer_loop
 
 LOGGER = logging.getLogger("harpocrates.worker")
@@ -81,6 +93,10 @@ def sanitize_traceback(err: BaseException) -> str:
     text = "".join(frames)
     return _cap_bytes(_redact_diagnostic_text(text))
 
+
+class JobCancelledError(Exception):
+    """Raised when a job is intentionally cancelled during worker execution."""
+
 @traced_job("job.media.embed")
 def process_embed(job: dict) -> dict:
     payload = job["payload"]
@@ -94,20 +110,20 @@ def process_embed(job: dict) -> dict:
     if not input_path.exists():
         raise RuntimeError(f"Input video file missing for job {job_id}")
         
-    report_job_progress(job_id, "hashing_source")
+    report_job_progress(job_id, "hashing_source", stage_revision=1, generation=job.get("_claim_generation"))
     source_hash = sha256_file(input_path)
 
     def on_frame(frames_done: int, frames_total: int | None) -> None:
         percent = (frames_done / frames_total * 100.0) if frames_total else None
-        report_job_progress(job_id, "embedding", percent)
+        report_job_progress(job_id, "embedding", percent, stage_revision=2, generation=job.get("_claim_generation"))
 
     embed_metadata(input_path, output_path, metadata, progress_callback=on_frame)
 
-    report_job_progress(job_id, "hashing_output")
+    report_job_progress(job_id, "hashing_output", stage_revision=3, generation=job.get("_claim_generation"))
     embedded_hash = sha256_file(output_path)
     metadata_hash = canonical_metadata_hash(metadata)
 
-    report_job_progress(job_id, "recording")
+    report_job_progress(job_id, "recording", stage_revision=4, generation=job.get("_claim_generation"))
     db_event = insert_proof_event(
         event_type="embed",
         file_name=normalize_filename(filename),
@@ -170,7 +186,7 @@ def process_silent_witness(job: dict) -> dict:
     credential_secret = payload["credential_secret"]
     nullifier_secret = payload["nullifier_secret"]
 
-    report_job_progress(job["id"], "generating_proof")
+    report_job_progress(job["id"], "generating_proof", stage_revision=1, generation=job.get("_claim_generation"))
     proof = generate_silent_witness(
         video_hash,
         credential_secret,
@@ -183,9 +199,9 @@ def process_verify_tx(job: dict) -> dict:
     """Reconcile a single registration tx enqueued at proof registration time."""
     return process_verify_tx_job(job.get("payload") or {})
 
-def heartbeat_loop(job_id: int, stop_event: threading.Event):
+def heartbeat_loop(job_id: int, stop_event: threading.Event, generation: int | None = None):
     while not stop_event.is_set():
-        heartbeat_job(job_id, lease_duration=300)
+        heartbeat_job(job_id, lease_duration=300, generation=generation)
         stop_event.wait(60)
 
 def tx_verification_loop(stop_event: threading.Event):
@@ -265,13 +281,41 @@ def _worker_heartbeat_stale_seconds() -> float:
         return DEFAULT_HEARTBEAT_STALE_SECONDS
 
 
+def _worker_max_concurrent_video_jobs_per_tenant() -> int:
+    raw = os.getenv("WORKER_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT")
+    if raw is None or not raw.strip():
+        return DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT
+    try:
+        val = int(raw)
+        return val if val > 0 else DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT
+
+
+def _remove_partial_output(job_id: int) -> None:
+    """Drop the output a timed-out job left behind, once its writer stopped."""
+    try:
+        get_job_output_path(job_id).unlink(missing_ok=True)
+    except OSError as e:
+        LOGGER.error("Partial output cleanup failed for job %s: %s", job_id, type(e).__name__)
+
+
 def run_worker(
     stop_event: threading.Event | None = None,
     grace_period_seconds: float | None = None,
     heartbeat_stale_seconds: float | None = None,
+    max_concurrent_video_jobs_per_tenant: int | None = None,
+    queue_ttl_seconds: float | None = None,
+    execution_timeout_seconds: float | None = None,
 ):
     init_db()
     config = load_config()
+    configure_stego_limits(
+        memory_limit_bytes=config.stego_memory_limit_bytes,
+        cpu_limit_seconds=config.stego_cpu_limit_seconds,
+        pool_max_workers=config.stego_pool_max_workers,
+    )
+    configure_noir_timeout(config.noir_proof_timeout_seconds)
     LOGGER.info("Worker started with config summary")
     log_structured(LOGGER, logging.INFO, {"event": "worker_start", "config": config.redacted_summary()})
     LOGGER.info(f"Starting worker {WORKER_ID}")
@@ -281,9 +325,18 @@ def run_worker(
 
     if grace_period_seconds is None:
         grace_period_seconds = _worker_grace_period_seconds()
+    # Two separate deadlines (0 disables each): queue expiry for pending jobs,
+    # execution timeout for the job this worker is running.
+    if queue_ttl_seconds is None:
+        queue_ttl_seconds = config.job_queue_ttl_seconds
+    if execution_timeout_seconds is None:
+        execution_timeout_seconds = config.job_execution_timeout_seconds
 
     if heartbeat_stale_seconds is None:
         heartbeat_stale_seconds = _worker_heartbeat_stale_seconds()
+
+    if max_concurrent_video_jobs_per_tenant is None:
+        max_concurrent_video_jobs_per_tenant = _worker_max_concurrent_video_jobs_per_tenant()
 
     def _signal_handler(signum, frame):
         LOGGER.info(f"Received signal {signum}, initiating graceful shutdown")
@@ -308,6 +361,7 @@ def run_worker(
     indexer_thread.start()
 
     last_sweep_time = time.time()
+    last_sweep_time = 0.0
     while not stop_event.is_set():
         try:
             now_time = time.time()
@@ -335,11 +389,14 @@ def run_worker(
                     )
             except Exception as e:
                 LOGGER.error("Stale heartbeat check failed: %s", type(e).__name__)
+            if queue_ttl_seconds:
+                expire_queued_jobs(queue_ttl_seconds)
 
             job = lease_job(
                 WORKER_ID,
                 ["embed", "extract", "silent_witness", "verify_tx"],
                 lease_duration=300,
+                max_concurrent_per_tenant=max_concurrent_video_jobs_per_tenant,
             )
             if not job:
                 stop_event.wait(2)
@@ -347,13 +404,31 @@ def run_worker(
 
             job_id = job["id"]
             job_type = job["type"]
+            job_deadline = _parse_iso_utc(job.get("deadline_at"))
+            # Writes from this claim carry its generation, so they are ignored
+            # once the job has been released or re-leased (see db._claim_is_current).
+            generation = job.get("_claim_generation")
+            claim = {"generation": generation} if generation is not None else {}
             LOGGER.info(f"Leased job {job_id} of type {job_type}")
 
             hb_stop_event = threading.Event()
-            hb_thread = threading.Thread(target=heartbeat_loop, args=(job_id, hb_stop_event))
+            hb_thread = threading.Thread(target=heartbeat_loop, args=(job_id, hb_stop_event, generation))
             hb_thread.start()
 
-            def _execute_job():
+            deadline_exceeded = threading.Event()
+
+            # Bind this job's values: after an execution timeout the loop leases
+            # the next job while this thread may still be running, and the loop
+            # variables are rebound to that next job.
+            def _execute_job(
+                job=job,
+                job_id=job_id,
+                job_type=job_type,
+                hb_stop_event=hb_stop_event,
+                hb_thread=hb_thread,
+                deadline_exceeded=deadline_exceeded,
+                claim=claim,
+            ):
                 try:
                     if job_type == "embed":
                         res = process_embed(job)
@@ -365,19 +440,40 @@ def run_worker(
                         res = process_verify_tx(job)
                     else:
                         raise ValueError(f"Unknown job type {job_type}")
-                    complete_job(job_id, res)
-                    LOGGER.info(f"Completed job {job_id}")
+                    if deadline_exceeded.is_set():
+                        pass  # the deadline watchdog already recorded the outcome
+                    elif is_job_cancelled(job_id):
+                        LOGGER.info(
+                            f"Job {job_id} was cancelled before completion; preserving cancelled state"
+                        )
+                        mark_job_cancelled(job_id)
+                    else:
+                        complete_job(job_id, res, **claim)
+                        LOGGER.info(f"Completed job {job_id}")
+                except JobCancelledError as err:
+                    LOGGER.info(f"Cancelled job {job_id}: {sanitize_exception_text(err)}")
+                    mark_job_cancelled(job_id, reason=str(err) or None)
                 except Exception as err:
-                    safe_message = sanitize_exception_text(err)
-                    LOGGER.error(f"Failed job {job_id}: {safe_message}")
-                    LOGGER.error(sanitize_traceback(err))
-                    is_fatal = isinstance(err, ValueError) and job_type != "verify_tx"
-                    if job_type == "verify_tx":
-                        is_fatal = isinstance(err, ValueError)
-                    fail_job(job_id, safe_message, is_fatal=is_fatal)
+                    if is_job_cancelled(job_id):
+                        LOGGER.info(
+                            f"Ignoring error for already-cancelled job {job_id}: {sanitize_exception_text(err)}"
+                        )
+                        mark_job_cancelled(job_id)
+                    elif not deadline_exceeded.is_set():
+                        safe_message = sanitize_exception_text(err)
+                        LOGGER.error(f"Failed job {job_id}: {safe_message}")
+                        LOGGER.error(sanitize_traceback(err))
+                        is_fatal = isinstance(err, ValueError) and job_type != "verify_tx"
+                        if job_type == "verify_tx":
+                            is_fatal = isinstance(err, ValueError)
+                        fail_job(job_id, safe_message, is_fatal=is_fatal, reason=type(err).__name__, **claim)
                 finally:
                     hb_stop_event.set()
                     hb_thread.join()
+                    # The process stopped writing: only now may a timed-out
+                    # job's partial output be cleaned.
+                    if release_job_writer(job_id):
+                        _remove_partial_output(job_id)
 
             work_thread = threading.Thread(target=_execute_job)
             work_thread.daemon = True
@@ -385,6 +481,39 @@ def run_worker(
 
             while work_thread.is_alive():
                 work_thread.join(timeout=0.1)
+                if (
+                    job_deadline is not None
+                    and work_thread.is_alive()
+                    and datetime.now(timezone.utc) >= job_deadline
+                ):
+                    deadline_exceeded.set()
+                    hb_stop_event.set()
+                    log_structured(
+                        LOGGER,
+                        logging.WARNING,
+                        {
+                            "event": "job_processing_deadline_exceeded",
+                            "job_id": job_id,
+                            "job_type": job_type,
+                            "reason": DEADLINE_EXCEEDED_REASON,
+                            "retryable": False,
+                            "cryptographic_failure": False,
+                        },
+                    )
+                    fail_job(job_id, "Processing deadline exceeded", is_fatal=True, reason=DEADLINE_EXCEEDED_REASON, **claim)
+                    break
+                if (
+                    execution_timeout_seconds
+                    and work_thread.is_alive()
+                    and time_out_job(job_id, execution_timeout_seconds)
+                ):
+                    # Python threads cannot be killed: the job is closed now and
+                    # the thread cleans its partial output when it returns.
+                    LOGGER.warning(
+                        f"Job {job_id} exceeded execution timeout of {execution_timeout_seconds}s; failing job"
+                    )
+                    hb_stop_event.set()
+                    break
                 if stop_event.is_set() and work_thread.is_alive():
                     work_thread.join(timeout=grace_period_seconds)
                     if work_thread.is_alive():
@@ -392,7 +521,13 @@ def run_worker(
                             f"Job {job_id} did not finish within grace period of {grace_period_seconds}s; releasing job"
                         )
                         hb_stop_event.set()
-                        fail_job(job_id, "Worker shutdown grace period exceeded", is_fatal=False)
+                        fail_job(
+                            job_id,
+                            "Worker shutdown grace period exceeded",
+                            is_fatal=False,
+                            reason="shutdown_grace_exceeded",
+                            **claim,
+                        )
                     break
 
         except Exception as e:

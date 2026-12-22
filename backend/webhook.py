@@ -2,10 +2,13 @@ import hashlib
 import hmac
 import json
 import logging
+import math
+import random
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 import urllib.request
 import urllib.error
 
@@ -13,10 +16,14 @@ from psycopg.types.json import Jsonb
 
 from db import get_connection, database_url
 from fetch_external import (
+    BlockedDestinationError,
     FetchTimeoutError,
+    REASON_REDIRECT_BLOCKED,
+    RedirectBlockedError,
     ResponseTooLargeError,
     safe_urlopen,
 )
+from logging_utils import sanitize_exception
 
 LOGGER = logging.getLogger("harpocrates.webhook")
 if not LOGGER.handlers:
@@ -30,10 +37,57 @@ LOGGER.setLevel(logging.INFO)
 _DEFAULT_CONNECT_TIMEOUT: float = 5.0
 _DEFAULT_READ_TIMEOUT: float = 10.0
 _DEFAULT_MAX_RESPONSE_BYTES: int = 65_536  # 64 KiB
+_DEFAULT_BATCH_SIZE: int = 10
+_DEFAULT_LEASE_BUFFER_SECONDS: float = 15.0
 
 
 MAX_RETRIES = 5
-RETRY_BACKOFF_SECONDS = [10, 60, 300, 3600, 86400] # 10s, 1m, 5m, 1h, 1d
+RETRY_BACKOFF_SECONDS = [10, 60, 300, 3600, 86400]  # 10s, 1m, 5m, 1h, 1d
+RETRY_JITTER_FRACTION: float = 0.2
+
+# Dead-letter inspection/requeue bounds used by the manage.py CLI. The list
+# endpoint never selects payloads, subscription secrets or URLs.
+DEAD_LETTER_STATUS = "dead_letter"
+DEAD_LETTER_LIST_DEFAULT_LIMIT = 100
+DEAD_LETTER_LIST_MAX_LIMIT = 1000
+DEAD_LETTER_REQUEUE_MAX_BATCH = 500
+
+
+def compute_retry_delay(
+    retry_count: int,
+    *,
+    jitter_fraction: float = RETRY_JITTER_FRACTION,
+    random_func: Callable[[], float] = random.random,
+) -> float:
+    """Compute retry backoff delay in seconds with bounded jitter.
+
+    Applies symmetric jitter of ``±jitter_fraction`` around the base schedule
+    entry in ``RETRY_BACKOFF_SECONDS``, clamped to ``[0, RETRY_BACKOFF_SECONDS[-1]]``
+    so the maximum delay is never exceeded.
+    """
+    if not isinstance(jitter_fraction, (int, float)) or isinstance(jitter_fraction, bool):
+        raise ValueError("jitter_fraction must be a finite float between 0.0 and 1.0")
+    jitter = float(jitter_fraction)
+    if not math.isfinite(jitter) or jitter < 0.0 or jitter > 1.0:
+        raise ValueError("jitter_fraction must be a finite float between 0.0 and 1.0")
+
+    index = max(0, int(retry_count))
+    base_delay = float(
+        RETRY_BACKOFF_SECONDS[index]
+        if index < len(RETRY_BACKOFF_SECONDS)
+        else RETRY_BACKOFF_SECONDS[-1]
+    )
+    max_delay = float(RETRY_BACKOFF_SECONDS[-1])
+
+    if jitter == 0.0:
+        return min(base_delay, max_delay)
+
+    sample = float(random_func())
+    if not math.isfinite(sample):
+        raise ValueError("random_func must return a finite float")
+    clamped_sample = min(1.0, max(0.0, sample))
+    factor = 1.0 + (2.0 * clamped_sample - 1.0) * jitter
+    return max(0.0, min(base_delay * factor, max_delay))
 
 
 # Fixed allow-list of event types a subscription may filter on.
@@ -110,12 +164,43 @@ def queue_webhook_deliveries(event_id: int) -> None:
         conn.commit()
 
 
-def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
+def compute_lease_duration(
+    batch_size: int = _DEFAULT_BATCH_SIZE,
+    *,
+    connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = _DEFAULT_READ_TIMEOUT,
+    buffer_seconds: float = _DEFAULT_LEASE_BUFFER_SECONDS,
+) -> int:
+    """Compute a lease duration (seconds) sized for a sequential batch."""
+    effective_batch = max(1, int(batch_size))
+    per_delivery = max(0.0, float(connect_timeout)) + max(0.0, float(read_timeout))
+    total = effective_batch * per_delivery + max(0.0, float(buffer_seconds))
+    return max(1, math.ceil(total))
+
+
+def lease_deliveries(
+    limit: int = _DEFAULT_BATCH_SIZE,
+    lease_duration: Optional[int] = None,
+    *,
+    connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = _DEFAULT_READ_TIMEOUT,
+) -> List[dict]:
     if not database_url():
         return []
 
+    effective_duration = (
+        compute_lease_duration(
+            limit,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+        )
+        if lease_duration is None
+        else lease_duration
+    )
+
     now = datetime.now(timezone.utc)
-    lease_expires = now + timedelta(seconds=lease_duration)
+    lease_expires = now + timedelta(seconds=effective_duration)
+    lease_token = uuid.uuid4().hex
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -123,7 +208,7 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
             cur.execute(
                 """
                 UPDATE webhook_deliveries
-                SET lease_expires_at = %s, updated_at = %s
+                SET lease_expires_at = %s, lease_token = %s, updated_at = %s
                 WHERE id IN (
                     SELECT id FROM webhook_deliveries
                     WHERE status IN ('pending', 'failed')
@@ -133,9 +218,9 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                 )
-                RETURNING id, subscription_id, event_id, retry_count
+                RETURNING id, subscription_id, event_id, retry_count, lease_token
                 """,
-                (lease_expires, now, now, now, limit)
+                (lease_expires, lease_token, now, now, now, limit)
             )
             deliveries = [dict(row) for row in cur.fetchall()]
 
@@ -162,6 +247,7 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
                     results.append({
                         "delivery_id": d["id"],
                         "retry_count": d["retry_count"],
+                        "lease_token": d["lease_token"],
                         "url": row["url"],
                         "secret_key": row["secret_key"],
                         "payload": {
@@ -184,9 +270,24 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
         return results
 
 
-def update_delivery_status(delivery_id: int, success: bool, status_code: Optional[int], retry_count: int) -> None:
+def update_delivery_status(
+    delivery_id: int,
+    success: bool,
+    status_code: Optional[int],
+    retry_count: int,
+    lease_token: Optional[str] = None,
+    *,
+    jitter_fraction: float = RETRY_JITTER_FRACTION,
+    random_func: Callable[[], float] = random.random,
+) -> bool:
     if not database_url():
-        return
+        return False
+    if not lease_token:
+        LOGGER.warning(
+            "Webhook delivery %d: skipping status update without lease token",
+            delivery_id,
+        )
+        return False
     now = datetime.now(timezone.utc)
 
     status = 'success'
@@ -197,7 +298,11 @@ def update_delivery_status(delivery_id: int, success: bool, status_code: Optiona
             status = 'dead_letter'
         else:
             status = 'failed'
-            delay = RETRY_BACKOFF_SECONDS[retry_count] if retry_count < len(RETRY_BACKOFF_SECONDS) else RETRY_BACKOFF_SECONDS[-1]
+            delay = compute_retry_delay(
+                retry_count,
+                jitter_fraction=jitter_fraction,
+                random_func=random_func,
+            )
             next_retry_at = now + timedelta(seconds=delay)
             retry_count += 1
 
@@ -207,12 +312,136 @@ def update_delivery_status(delivery_id: int, success: bool, status_code: Optiona
                 """
                 UPDATE webhook_deliveries
                 SET status = %s, retry_count = %s, next_retry_at = %s,
-                    last_response_code = %s, lease_expires_at = NULL, updated_at = %s
-                WHERE id = %s
+                    last_response_code = %s, lease_expires_at = NULL,
+                    lease_token = NULL, updated_at = %s
+                WHERE id = %s AND lease_token = %s
                 """,
-                (status, retry_count, next_retry_at, status_code, now, delivery_id)
+                (status, retry_count, next_retry_at, status_code, now, delivery_id, lease_token)
             )
+            updated = cur.rowcount > 0
         conn.commit()
+
+    if not updated:
+        LOGGER.warning(
+            "Webhook delivery %d: stale lease token; status update ignored",
+            delivery_id,
+        )
+    return updated
+
+
+def _isoformat(value: Any) -> Optional[str]:
+    return value.isoformat() if value is not None else None
+
+
+def _dead_letter_summary(row: dict) -> dict:
+    """Project a delivery row onto fields safe to print.
+
+    ``attempts`` is ``retry_count + 1``: the initial attempt plus each retry,
+    matching the ``X-Harpocrates-Attempt`` header. Only ids, attempt counts and
+    the last response code are exposed; payloads, subscription secrets and URLs
+    are never selected by the query.
+    """
+    return {
+        "delivery_id": row["id"],
+        "subscription_id": row["subscription_id"],
+        "event_id": row["event_id"],
+        "attempts": int(row["retry_count"]) + 1,
+        "last_status_code": row["last_response_code"],
+        "created_at": _isoformat(row.get("created_at")),
+        "updated_at": _isoformat(row.get("updated_at")),
+    }
+
+
+def list_dead_lettered_deliveries(
+    limit: int = DEAD_LETTER_LIST_DEFAULT_LIMIT,
+) -> List[dict]:
+    """Return dead-lettered deliveries with non-sensitive diagnostics only.
+
+    Ordered oldest first so operators requeue the longest-stuck deliveries
+    first. Returns ``[]`` when no database is configured.
+    """
+    if not database_url():
+        return []
+
+    bounded = max(1, min(int(limit), DEAD_LETTER_LIST_MAX_LIMIT))
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, subscription_id, event_id, retry_count,
+                       last_response_code, created_at, updated_at
+                FROM webhook_deliveries
+                WHERE status = %s
+                ORDER BY updated_at ASC, id ASC
+                LIMIT %s
+                """,
+                (DEAD_LETTER_STATUS, bounded),
+            )
+            rows = cur.fetchall()
+    return [_dead_letter_summary(row) for row in rows]
+
+
+def requeue_dead_lettered_deliveries(
+    delivery_ids: List[int],
+    *,
+    dry_run: bool = False,
+) -> dict:
+    """Requeue the selected dead-lettered deliveries.
+
+    Only rows still in ``dead_letter`` are changed; unknown or already-requeued
+    ids are reported under ``skipped``. Requeuing resets the retry counter and
+    clears any stale lease so the dispatcher can attempt the delivery with the
+    full retry schedule. Payloads, secrets and URLs are never read or printed.
+
+    Returns a summary dict with ``requested``, ``requeued``, ``skipped`` and
+    ``dry_run``. With ``dry_run`` nothing is written and ``requeued`` lists the
+    ids that *would* be requeued.
+    """
+    requested = sorted({int(delivery_id) for delivery_id in delivery_ids})
+    summary = {
+        "requested": requested,
+        "requeued": [],
+        "skipped": [],
+        "dry_run": dry_run,
+    }
+    if not requested or not database_url():
+        summary["skipped"] = requested
+        return summary
+    if len(requested) > DEAD_LETTER_REQUEUE_MAX_BATCH:
+        raise ValueError(
+            f"at most {DEAD_LETTER_REQUEUE_MAX_BATCH} deliveries can be requeued at once"
+        )
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            if dry_run:
+                cur.execute(
+                    """
+                    SELECT id FROM webhook_deliveries
+                    WHERE status = %s AND id = ANY(%s)
+                    ORDER BY id
+                    """,
+                    (DEAD_LETTER_STATUS, requested),
+                )
+                eligible = [int(row["id"]) for row in cur.fetchall()]
+            else:
+                cur.execute(
+                    """
+                    UPDATE webhook_deliveries
+                    SET status = 'pending', retry_count = 0, next_retry_at = now(),
+                        lease_expires_at = NULL, lease_token = NULL, updated_at = now()
+                    WHERE status = %s AND id = ANY(%s)
+                    RETURNING id
+                    """,
+                    (DEAD_LETTER_STATUS, requested),
+                )
+                eligible = sorted(int(row["id"]) for row in cur.fetchall())
+                conn.commit()
+
+    eligible_set = set(eligible)
+    summary["requeued"] = eligible
+    summary["skipped"] = [i for i in requested if i not in eligible_set]
+    return summary
 
 
 def sign_payload(payload_bytes: bytes, secret: str, timestamp: int) -> str:
@@ -269,16 +498,41 @@ def dispatch_webhook(
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
             max_bytes=max_response_bytes,
+            block_private_networks=True,
+            follow_redirects=False,
         )
         status_code = result.status
         if 200 <= status_code < 300:
             success = True
+        elif 300 <= status_code < 400:
+            LOGGER.warning(
+                "Webhook delivery %d: delivery failed (reason=%s, status=%d)",
+                delivery["delivery_id"],
+                REASON_REDIRECT_BLOCKED,
+                status_code,
+            )
         else:
             LOGGER.warning(
                 "Webhook delivery %d: non-2xx status %d",
                 delivery["delivery_id"],
                 status_code,
             )
+
+    except RedirectBlockedError as exc:
+        status_code = exc.status_code
+        LOGGER.warning(
+            "Webhook delivery %d: delivery failed (reason=%s, status=%d)",
+            delivery["delivery_id"],
+            exc.reason,
+            exc.status_code,
+        )
+
+    except BlockedDestinationError as exc:
+        LOGGER.warning(
+            "Webhook delivery %d: delivery failed (reason=%s)",
+            delivery["delivery_id"],
+            exc.reason,
+        )
 
     except FetchTimeoutError as exc:
         LOGGER.warning(
@@ -296,11 +550,19 @@ def dispatch_webhook(
 
     except urllib.error.HTTPError as exc:
         status_code = exc.code
-        LOGGER.warning(
-            "Webhook delivery %d: HTTP error %d",
-            delivery["delivery_id"],
-            exc.code,
-        )
+        if 300 <= exc.code < 400:
+            LOGGER.warning(
+                "Webhook delivery %d: delivery failed (reason=%s, status=%d)",
+                delivery["delivery_id"],
+                REASON_REDIRECT_BLOCKED,
+                exc.code,
+            )
+        else:
+            LOGGER.warning(
+                "Webhook delivery %d: HTTP error %d",
+                delivery["delivery_id"],
+                exc.code,
+            )
 
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning(
@@ -310,29 +572,78 @@ def dispatch_webhook(
         )
 
     update_delivery_status(
-        delivery["delivery_id"], success, status_code, delivery["retry_count"]
+        delivery["delivery_id"],
+        success,
+        status_code,
+        delivery["retry_count"],
+        lease_token=delivery.get("lease_token"),
     )
 
 
 class WebhookWorker(threading.Thread):
-    def __init__(self, poll_interval: float = 2.0):
+    """Poll for due webhook deliveries until ``stop()`` is called.
+
+    The poll wait uses a ``threading.Event`` so ``stop()`` wakes the thread
+    immediately instead of waiting out the poll interval. Dispatcher loop
+    failures are logged with their type and a redacted message from
+    ``sanitize_exception`` so raw exception text does not reach logs.
+    """
+
+    def __init__(
+        self,
+        poll_interval: float = 2.0,
+        *,
+        batch_size: int = _DEFAULT_BATCH_SIZE,
+        connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
+        read_timeout: float = _DEFAULT_READ_TIMEOUT,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    ):
         super().__init__(daemon=True)
         self.poll_interval = poll_interval
-        self.running = True
+        self.batch_size = batch_size
+        self.connect_timeout = connect_timeout
+        self.read_timeout = read_timeout
+        self.max_response_bytes = max_response_bytes
+        self._stop_event = threading.Event()
+
+    @property
+    def running(self) -> bool:
+        return not self._stop_event.is_set()
+
+    @running.setter
+    def running(self, value: bool) -> None:
+        if value:
+            self._stop_event.clear()
+        else:
+            self._stop_event.set()
 
     def run(self):
         LOGGER.info("Starting webhook dispatcher thread")
-        while self.running:
+        while not self._stop_event.is_set():
             try:
-                deliveries = lease_deliveries()
+                deliveries = lease_deliveries(
+                    limit=self.batch_size,
+                    connect_timeout=self.connect_timeout,
+                    read_timeout=self.read_timeout,
+                )
                 for delivery in deliveries:
-                    dispatch_webhook(delivery)
-                
+                    dispatch_webhook(
+                        delivery,
+                        connect_timeout=self.connect_timeout,
+                        read_timeout=self.read_timeout,
+                        max_response_bytes=self.max_response_bytes,
+                    )
+
                 if not deliveries:
-                    time.sleep(self.poll_interval)
-            except Exception as e:
-                LOGGER.error(f"Error in webhook dispatcher: {e}")
-                time.sleep(self.poll_interval)
+                    self._stop_event.wait(self.poll_interval)
+            except Exception as exc:  # noqa: BLE001
+                safe_error = sanitize_exception(exc)
+                LOGGER.error(
+                    "Error in webhook dispatcher: %s: %s",
+                    safe_error["type"],
+                    safe_error["message"],
+                )
+                self._stop_event.wait(self.poll_interval)
 
     def stop(self):
         self.running = False

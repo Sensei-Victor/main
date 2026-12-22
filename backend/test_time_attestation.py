@@ -12,6 +12,7 @@ Covers:
 - Rejection of receipt metadata containing unsupported critical extensions
 """
 
+import dataclasses
 import time
 import pytest
 from time_attestation import (
@@ -32,6 +33,7 @@ from time_attestation import (
     MAX_TIMESTAMP_TOKEN_SIZE,
     MAX_ANCHOR_COUNT,
     PROFILE_ID,
+    bind_statement,
 )
 
 
@@ -666,3 +668,15 @@ def test_time_bounds_canonical_hash_deterministic(valid_attestation, current_tim
     assert hash1 == hash2
     # Hash should be deterministic and include time bounds
     assert len(hash1) == 64
+
+
+def test_statement_binding_round_trips_and_detects_tampering():
+    parent = "1" * 64
+    bound = bind_statement(create_time_attestation(VALID_EVIDENCE_DIGEST), parent)
+
+    decoded = decode_time_attestation(encode_time_attestation(bound))
+    assert decoded.parent_statement_digest == parent
+    assert validate_time_attestation(decoded, VALID_EVIDENCE_DIGEST) == []
+
+    tampered = dataclasses.replace(bound, parent_statement_digest="2" * 64)
+    assert any("bindingDigest does not match" in e for e in validate_time_attestation(tampered, VALID_EVIDENCE_DIGEST))

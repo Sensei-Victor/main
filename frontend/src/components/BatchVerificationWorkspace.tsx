@@ -21,10 +21,20 @@ import {
   BatchVerifier,
   type BatchItemResult,
   type BatchOutcome,
+  type BatchPreflightReport,
   type BatchProgress,
   type BatchSummary,
+  formatBytes,
 } from '../batchVerifier'
-import { exportBatchCSV, exportBatchJSON, exportReceiptCollection } from '../batchExport'
+import {
+  EXPORT_PRIVACY_PROFILES,
+  exportBatchCSV,
+  exportBatchJSON,
+  exportPreflightReportCSV,
+  exportPreflightReportJSON,
+  exportReceiptCollection,
+  type ExportPrivacyProfile,
+} from '../batchExport'
 
 type Props = {
   apiBase: string
@@ -37,6 +47,7 @@ type FilterType = 'all' | 'confirmed' | 'revoked' | 'unconfirmed' | 'duplicate' 
 export default function BatchVerificationWorkspace({ apiBase, contractId, wallet }: Props) {
   const [verifier] = useState(() => new BatchVerifier({ apiBase, contractId, wallet }))
   const [items, setItems] = useState<BatchItemResult[]>([])
+  const [preflight, setPreflight] = useState<BatchPreflightReport | null>(null)
   const [progress, setProgress] = useState<BatchProgress | null>(null)
   const [summary, setSummary] = useState<BatchSummary | null>(null)
   const [isRunning, setIsRunning] = useState(false)
@@ -44,6 +55,7 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
   const [searchQuery, setSearchQuery] = useState('')
   const [detailItem, setDetailItem] = useState<BatchItemResult | null>(null)
   const [showConfig, setShowConfig] = useState(false)
+  const [exportPrivacyProfile, setExportPrivacyProfile] = useState<ExportPrivacyProfile>('public')
 
   // Config settings
   const [concurrency, setConcurrency] = useState(3)
@@ -69,6 +81,9 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
       contractId,
       wallet,
     })
+
+    // Cheap preflight over names, types and sizes, shown before any hashing starts.
+    setPreflight(verifier.runPreflight(fileArray))
 
     const initialItems = fileArray.map((file, idx) => ({
       id: `item-${idx}-${Date.now()}`,
@@ -137,6 +152,7 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
   const clearBatch = () => {
     if (isRunning) cancelBatch()
     setItems([])
+    setPreflight(null)
     setProgress(null)
     setSummary(null)
     setDetailItem(null)
@@ -211,8 +227,32 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
     URL.revokeObjectURL(url)
   }
 
-  const exportJSON = () => triggerDownload(exportBatchJSON(items), 'harpocrates-batch-report.json', 'application/json')
-  const exportCSV = () => triggerDownload(exportBatchCSV(items), 'harpocrates-batch-report.csv', 'text/csv')
+  const exportJSON = () =>
+    triggerDownload(
+      exportBatchJSON(items, exportPrivacyProfile, preflight),
+      `harpocrates-batch-report-${exportPrivacyProfile}.json`,
+      'application/json',
+    )
+  const exportCSV = () =>
+    triggerDownload(
+      exportBatchCSV(items, exportPrivacyProfile),
+      `harpocrates-batch-report-${exportPrivacyProfile}.csv`,
+      'text/csv',
+    )
+  const exportPreflightJSON = () =>
+    preflight &&
+    triggerDownload(
+      exportPreflightReportJSON(preflight, exportPrivacyProfile),
+      `harpocrates-preflight-report-${exportPrivacyProfile}.json`,
+      'application/json',
+    )
+  const exportPreflightCSV = () =>
+    preflight &&
+    triggerDownload(
+      exportPreflightReportCSV(preflight, exportPrivacyProfile),
+      `harpocrates-preflight-report-${exportPrivacyProfile}.csv`,
+      'text/csv',
+    )
   const exportReceipts = () =>
     triggerDownload(exportReceiptCollection(items), 'harpocrates-receipt-collection.json', 'application/json')
 
@@ -369,12 +409,26 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
             </button>
 
             <div className="export-group">
+              <label className="export-privacy-selector" htmlFor="batch-export-privacy-profile">
+                <span className="sr-only">Export privacy profile</span>
+                <select
+                  id="batch-export-privacy-profile"
+                  aria-label="Export privacy profile"
+                  value={exportPrivacyProfile}
+                  onChange={(e) => setExportPrivacyProfile(e.target.value as ExportPrivacyProfile)}
+                  disabled={items.length === 0 || isRunning}
+                  title={EXPORT_PRIVACY_PROFILES[exportPrivacyProfile].description}
+                >
+                  <option value="public">{EXPORT_PRIVACY_PROFILES.public.label}</option>
+                  <option value="owner-only">{EXPORT_PRIVACY_PROFILES['owner-only'].label}</option>
+                </select>
+              </label>
               <button
                 className="icon-button secondary"
                 type="button"
                 onClick={exportJSON}
                 disabled={items.length === 0 || isRunning}
-                title="Export JSON Report"
+                title={`Export JSON Report (${EXPORT_PRIVACY_PROFILES[exportPrivacyProfile].label})`}
               >
                 <Download size={16} aria-hidden="true" />
                 <span>JSON</span>
@@ -384,7 +438,7 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
                 type="button"
                 onClick={exportCSV}
                 disabled={items.length === 0 || isRunning}
-                title="Export CSV Report"
+                title={`Export CSV Report (${EXPORT_PRIVACY_PROFILES[exportPrivacyProfile].label})`}
               >
                 <Download size={16} aria-hidden="true" />
                 <span>CSV</span>
@@ -399,10 +453,36 @@ export default function BatchVerificationWorkspace({ apiBase, contractId, wallet
                 <FileCheck size={16} aria-hidden="true" />
                 <span>Receipts</span>
               </button>
+              {preflight ? (
+                <>
+                  <button
+                    className="icon-button secondary"
+                    type="button"
+                    onClick={exportPreflightJSON}
+                    disabled={isRunning}
+                    title={`Export Preflight JSON (${EXPORT_PRIVACY_PROFILES[exportPrivacyProfile].label})`}
+                  >
+                    <Download size={16} aria-hidden="true" />
+                    <span>Preflight JSON</span>
+                  </button>
+                  <button
+                    className="icon-button secondary"
+                    type="button"
+                    onClick={exportPreflightCSV}
+                    disabled={isRunning}
+                    title={`Export Preflight CSV (${EXPORT_PRIVACY_PROFILES[exportPrivacyProfile].label})`}
+                  >
+                    <Download size={16} aria-hidden="true" />
+                    <span>Preflight CSV</span>
+                  </button>
+                </>
+              ) : null}
             </div>
           </div>
         ) : null}
       </section>
+
+      {preflight ? <PreflightReportPanel preflight={preflight} /> : null}
 
       {/* Aggregate Metrics Bar */}
       {progress ? (
@@ -693,4 +773,74 @@ function StatusBadge({ status }: { status: BatchOutcome }) {
     default:
       return <span className="badge badge-pending">Pending</span>
   }
+}
+
+function PreflightReportPanel({ preflight }: { preflight: BatchPreflightReport }) {
+  const issueCounts = [
+    preflight.duplicateCount > 0 ? `${preflight.duplicateCount} duplicate input(s)` : null,
+    preflight.unsupportedCount > 0 ? `${preflight.unsupportedCount} unsupported format(s)` : null,
+    preflight.oversizedCount > 0 ? `${preflight.oversizedCount} oversized input(s)` : null,
+  ].filter(Boolean)
+  const issues = [...preflight.unsupported, ...preflight.duplicates, ...preflight.oversized]
+
+  return (
+    <section className="preflight-report-panel" aria-label="Batch Preflight Report">
+      <header className="preflight-report-header">
+        <FileCheck size={20} aria-hidden="true" />
+        <h3>Batch Preflight Report</h3>
+        <span className={`badge ${preflight.hasIssues ? 'badge-unconfirmed' : 'badge-confirmed'}`}>
+          {preflight.hasIssues ? 'Issues Detected' : 'Preflight Passed'}
+        </span>
+      </header>
+
+      <div className="metrics-banner">
+        <div className="metric-card">
+          <span>Total Bytes</span>
+          <strong>{formatBytes(preflight.totalBytes)}</strong>
+        </div>
+        <div className="metric-card">
+          <span>Total Inputs</span>
+          <strong>{preflight.totalFiles}</strong>
+        </div>
+        <div className={`metric-card ${preflight.duplicateCount > 0 ? 'purple' : ''}`}>
+          <span>Duplicate Inputs</span>
+          <strong>{preflight.duplicateCount}</strong>
+        </div>
+        <div className={`metric-card ${preflight.unsupportedCount > 0 ? 'danger' : ''}`}>
+          <span>Unsupported Formats</span>
+          <strong>{preflight.unsupportedCount}</strong>
+        </div>
+        <div className={`metric-card ${preflight.oversizedCount > 0 ? 'error' : ''}`}>
+          <span>Oversized</span>
+          <strong>{preflight.oversizedCount}</strong>
+        </div>
+        <div className="metric-card success">
+          <span>Valid to Verify</span>
+          <strong>{preflight.validCount}</strong>
+        </div>
+      </div>
+
+      {preflight.hasIssues ? (
+        <div className="preflight-alert" role="alert">
+          <p>
+            <AlertTriangle size={16} aria-hidden="true" />
+            <strong>Preflight Notice:</strong> {issueCounts.join(' and ')} detected. Review these inputs before
+            starting verification.
+          </p>
+          <ul>
+            {issues.map((issue, i) => (
+              <li key={i}>
+                <code>{issue.fileName}</code> ({formatBytes(issue.fileSizeBytes)}): {issue.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className="preflight-ok">
+          All {preflight.totalFiles} inputs passed preflight format, size and uniqueness checks (
+          {formatBytes(preflight.totalBytes)}).
+        </p>
+      )}
+    </section>
+  )
 }

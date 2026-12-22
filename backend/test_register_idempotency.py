@@ -275,3 +275,21 @@ class TierIdempotencyBindingTest(unittest.TestCase):
             self.assertEqual(r2.status_code, 409)
             self.assertEqual(r2.get_json()["conflict_field"], "tier")
             self.assertEqual(len(jobs_enqueued), 1)
+
+
+class LivePendingLockTest(unittest.TestCase):
+    def test_live_lock_held_elsewhere_returns_409_without_running_handler(self) -> None:
+        @idem_mod.idempotent("register")
+        def view():
+            raise AssertionError("handler must not run while another caller holds the lock")
+
+        with patch.object(idem_mod, "_db_available", return_value=True), patch.object(
+            idem_mod, "_canonical_digest", return_value="abc"
+        ), patch.object(idem_mod, "get_idempotency_record", side_effect=[None, {"status": "PENDING"}]), patch.object(
+            idem_mod, "create_idempotency_record", return_value=(7, "IN_PROGRESS")
+        ):
+            from app import app
+
+            with app.test_request_context("/api/proofs/register", method="POST", json={}):
+                response, status = view()
+        self.assertEqual(status, 409)

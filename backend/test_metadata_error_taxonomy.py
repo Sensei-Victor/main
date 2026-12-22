@@ -297,6 +297,21 @@ class TestEmbedMetadataErrorBoundary(unittest.TestCase):
         self.assertEqual(response.status_code, 413)
         self.assertEqual(response.json["error"]["code"], METADATA_OVERSIZED)
 
+    def test_non_finite_number_is_canonical_invalid_field(self):
+        base = json.dumps({**_VALID_METADATA, "version": 2})
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                raw = base[:-1] + ', "witness_score": ' + token + "}"
+                with self._client() as client:
+                    response = self._post(client, raw)
+                self.assertEqual(response.status_code, 400)
+                error = response.json["error"]
+                self.assertEqual(error["code"], METADATA_INVALID_FIELD)
+                self.assertIn("non-finite", error["message"])
+                # Unknown, caller-chosen key names are never echoed back.
+                self.assertNotIn("field", error)
+                self.assertNotIn("witness_score", response.get_data(as_text=True))
+
     def test_error_body_never_echoes_metadata_values(self):
         payload = dict(_VALID_METADATA, sourceHash="bad", witness=_SECRET)
         with self._client() as client:

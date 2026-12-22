@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -46,7 +50,9 @@ class AnalyticsLimits:
     max_total_redaction_nodes: int = 16_384
     max_endpoint_segments: int = 32
     max_export_bytes: int = 4_194_304
+    max_import_bytes: int = 4_194_304
     max_pending_nonces: int = 16_384
+    max_nonces_per_session: int = 512
     max_session_id_bytes: int = 256
     max_concurrent_events: int = 512
     max_sampling_bucket: int = 1_000_000
@@ -59,7 +65,9 @@ class AnalyticsLimits:
             ("max_total_redaction_nodes", self.max_total_redaction_nodes),
             ("max_endpoint_segments", self.max_endpoint_segments),
             ("max_export_bytes", self.max_export_bytes),
+            ("max_import_bytes", self.max_import_bytes),
             ("max_pending_nonces", self.max_pending_nonces),
+            ("max_nonces_per_session", self.max_nonces_per_session),
             ("max_session_id_bytes", self.max_session_id_bytes),
             ("max_concurrent_events", self.max_concurrent_events),
             ("max_sampling_bucket", self.max_sampling_bucket),
@@ -83,11 +91,11 @@ class SamplingConfig:
     )
 
     def __post_init__(self) -> None:
-        if not (0.0 <= self.default_rate <= 1.0):
-            raise ValueError(f"SamplingConfig.default_rate must be in [0,1], got {self.default_rate}")
+        if not math.isfinite(self.default_rate) or not (0.0 <= self.default_rate <= 1.0):
+            raise ValueError(f"SamplingConfig.default_rate must be finite and in [0,1], got {self.default_rate}")
         for key, value in self.allowlist_overrides.items():
-            if not (0.0 <= value <= 1.0):
-                raise ValueError(f"SamplingConfig.allowlist_overrides['{key}'] must be in [0,1], got {value}")
+            if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+                raise ValueError(f"SamplingConfig.allowlist_overrides['{key}'] must be finite and in [0,1], got {value}")
 
 
 @dataclass
@@ -124,6 +132,35 @@ class AnalyticsFeatureFlags:
     export_safety_validation_enabled: bool = True
     operational_signals_enabled: bool = True
     middleware_auto_instrument: bool = True
+    dimension_validation_enabled: bool = True
+
+
+@dataclass
+class DimensionConfig:
+    enabled: bool = True
+    reject_hashes: bool = True
+    reject_filenames: bool = True
+    allowed_vocabulary: Tuple[str, ...] = (
+        "endpoint",
+        "method",
+        "status",
+        "error_code",
+        "category",
+        "operation",
+        "retry_attempt",
+        "source",
+        "version",
+        "schema",
+        "rollout",
+        "host",
+        "service",
+        "error_type",
+        "lifecycle",
+        "event_name",
+        "status_code",
+        "environment",
+        "domain",
+    )
 
 
 @dataclass
@@ -146,6 +183,7 @@ class AnalyticsConfig:
     export: ExportConfig = field(default_factory=ExportConfig)
     persistence: AnalyticsPersistenceConfig = field(default_factory=AnalyticsPersistenceConfig)
     features: AnalyticsFeatureFlags = field(default_factory=AnalyticsFeatureFlags)
+    dimensions: DimensionConfig = field(default_factory=DimensionConfig)
     rollout: AnalyticsRolloutConfig = field(default_factory=AnalyticsRolloutConfig)
     crypto_domains: Tuple[CryptoDomainVersion, ...] = (
         REDACTION_DOMAIN,
@@ -169,13 +207,16 @@ def _safe_int(value: Optional[str], default: int) -> int:
         return default
 
 
-def _safe_float(value: Optional[str], default: float) -> float:
+def _safe_float(value: Optional[str], default: Optional[float]) -> Optional[float]:
     if value is None:
         return default
     try:
-        return float(value)
+        parsed = float(value)
     except (ValueError, TypeError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
 
 
 def _safe_bool(value: Optional[str], default: bool) -> bool:
@@ -193,6 +234,8 @@ def _clamp(value: int, min_val: int, max_val: Optional[int] = None) -> int:
 
 
 def _clamp_float(value: float, min_val: float, max_val: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"value must be finite, got {value}")
     if value < min_val:
         return min_val
     if value > max_val:
@@ -211,13 +254,33 @@ def load_analytics_config(**overrides) -> AnalyticsConfig:
     if raw_max_event_bytes is not None:
         config.limits.max_event_bytes = _clamp(raw_max_event_bytes, 1)
 
+    raw_max_import_bytes = _safe_int(os.getenv("ANALYTICS_MAX_IMPORT_BYTES"), None)
+    if raw_max_import_bytes is not None:
+        config.limits.max_import_bytes = _clamp(raw_max_import_bytes, 1)
+
     raw_max_log_entries = _safe_int(os.getenv("ANALYTICS_MAX_LOG_ENTRIES"), None)
     if raw_max_log_entries is not None:
         config.limits.max_log_entries_per_request = _clamp(raw_max_log_entries, 1)
 
-    raw_sampling_rate = _safe_float(os.getenv("ANALYTICS_SAMPLING_RATE"), None)
-    if raw_sampling_rate is not None:
-        config.sampling.default_rate = _clamp_float(raw_sampling_rate, 0.0, 1.0)
+    raw_max_pending_nonces = _safe_int(os.getenv("ANALYTICS_MAX_PENDING_NONCES"), None)
+    if raw_max_pending_nonces is not None:
+        config.limits.max_pending_nonces = _clamp(raw_max_pending_nonces, 1)
+
+    raw_max_nonces_per_session = _safe_int(os.getenv("ANALYTICS_MAX_NONCES_PER_SESSION"), None)
+    if raw_max_nonces_per_session is not None:
+        config.limits.max_nonces_per_session = _clamp(raw_max_nonces_per_session, 1)
+
+    env_sampling_rate = os.getenv("ANALYTICS_SAMPLING_RATE")
+    if env_sampling_rate is not None and env_sampling_rate.strip() != "":
+        raw_sampling_rate = _safe_float(env_sampling_rate, None)
+        if raw_sampling_rate is not None:
+            config.sampling.default_rate = _clamp_float(raw_sampling_rate, 0.0, 1.0)
+        else:
+            logger.warning(
+                "Invalid ANALYTICS_SAMPLING_RATE configuration (expected finite float in [0.0, 1.0]); "
+                "falling back to default_rate=%.1f",
+                config.sampling.default_rate,
+            )
 
     raw_consent_enabled = os.getenv("ANALYTICS_CONSENT_ENABLED")
     if raw_consent_enabled is not None:
@@ -255,6 +318,12 @@ def load_analytics_config(**overrides) -> AnalyticsConfig:
             raw_export_token_required, config.export.export_token_required_in_production
         )
 
+    raw_dimension_validation = os.getenv("ANALYTICS_DIMENSION_VALIDATION_ENABLED")
+    if raw_dimension_validation is not None:
+        config.features.dimension_validation_enabled = _safe_bool(
+            raw_dimension_validation, config.features.dimension_validation_enabled
+        )
+
     for key, value in overrides.items():
         if key == "limits" and isinstance(value, dict):
             for k, v in value.items():
@@ -264,6 +333,7 @@ def load_analytics_config(**overrides) -> AnalyticsConfig:
             for k, v in value.items():
                 if hasattr(config.sampling, k):
                     setattr(config.sampling, k, v)
+            config.sampling.__post_init__()
         elif key == "export" and isinstance(value, dict):
             for k, v in value.items():
                 if hasattr(config.export, k):
@@ -276,6 +346,10 @@ def load_analytics_config(**overrides) -> AnalyticsConfig:
             for k, v in value.items():
                 if hasattr(config.features, k):
                     setattr(config.features, k, v)
+        elif key == "dimensions" and isinstance(value, dict):
+            for k, v in value.items():
+                if hasattr(config.dimensions, k):
+                    setattr(config.dimensions, k, v)
         elif key == "rollout" and isinstance(value, dict):
             for k, v in value.items():
                 if hasattr(config.rollout, k):

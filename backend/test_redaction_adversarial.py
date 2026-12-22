@@ -30,10 +30,13 @@ from analytics.redaction import (
     versioned_domain_tag,
 )
 from logging_utils import (
+    DIAGNOSTIC_MAX_BYTES,
     REDACTED_VALUE,
     SENSITIVE_KEYS,
     log_structured,
     redact_sensitive,
+    sanitize_diagnostic_text,
+    sanitize_exception,
 )
 
 # ---------------------------------------------------------------------------
@@ -653,6 +656,79 @@ class TestHelperUtilities(unittest.TestCase):
     def test_versioned_domain_tag_accepts_non_string(self):
         tag = versioned_domain_tag({"key": "val"})
         self.assertTrue(tag.startswith("v1:"))
+
+
+# ---------------------------------------------------------------------------
+# 11. logging_utils.sanitize_diagnostic_text – compound secret redaction
+# ---------------------------------------------------------------------------
+
+class TestLoggingUtilsSanitizeDiagnosticText(unittest.TestCase):
+    """Tests for diagnostic text sanitization of compound secret assignments."""
+
+    def test_compound_snake_case_secrets_redacted(self):
+        text = (
+            f"credential_secret={_SECRET_PASSWORD} "
+            f"nullifier_secret: {_JWT_TOKEN} "
+            f"user_password=pw123 "
+            f"auth_token: tok456 "
+            f"service_api_key=key789 "
+            f"signing_private_key=priv000 "
+            f"proof_witness=wit111"
+        )
+        sanitized = sanitize_diagnostic_text(text)
+        for leaked in (_SECRET_PASSWORD, _JWT_TOKEN, "pw123", "tok456", "key789", "priv000", "wit111"):
+            self.assertNotIn(leaked, sanitized)
+        self.assertIn(f"credential_secret={REDACTED_VALUE}", sanitized)
+        self.assertIn(f"nullifier_secret: {REDACTED_VALUE}", sanitized)
+        self.assertIn(f"user_password={REDACTED_VALUE}", sanitized)
+        self.assertIn(f"auth_token: {REDACTED_VALUE}", sanitized)
+        self.assertIn(f"service_api_key={REDACTED_VALUE}", sanitized)
+        self.assertIn(f"signing_private_key={REDACTED_VALUE}", sanitized)
+        self.assertIn(f"proof_witness={REDACTED_VALUE}", sanitized)
+
+    def test_compound_kebab_case_secrets_redacted(self):
+        text = (
+            f"credential-secret={_SECRET_PASSWORD} "
+            f"nullifier-secret: {_JWT_TOKEN} "
+            f"service-api-key=key789"
+        )
+        sanitized = sanitize_diagnostic_text(text)
+        self.assertNotIn(_SECRET_PASSWORD, sanitized)
+        self.assertNotIn(_JWT_TOKEN, sanitized)
+        self.assertNotIn("key789", sanitized)
+        self.assertIn(f"credential-secret={REDACTED_VALUE}", sanitized)
+        self.assertIn(f"nullifier-secret: {REDACTED_VALUE}", sanitized)
+        self.assertIn(f"service-api-key={REDACTED_VALUE}", sanitized)
+
+    def test_simple_keys_and_bearer_remain_redacted(self):
+        text = f"secret={_SECRET_PASSWORD} token: tok123 Bearer {_JWT_TOKEN}"
+        sanitized = sanitize_diagnostic_text(text)
+        self.assertNotIn(_SECRET_PASSWORD, sanitized)
+        self.assertNotIn("tok123", sanitized)
+        self.assertNotIn(_JWT_TOKEN, sanitized)
+        self.assertIn(f"secret={REDACTED_VALUE}", sanitized)
+        self.assertIn(f"token: {REDACTED_VALUE}", sanitized)
+        self.assertIn(f"Bearer {REDACTED_VALUE}", sanitized)
+
+    def test_non_secret_assignments_and_plain_text_preserved(self):
+        text = "request_id=req-123 trace_id: tr-456 credential_secret rotated without assignment"
+        sanitized = sanitize_diagnostic_text(text)
+        self.assertEqual(sanitized, text)
+
+    def test_preserves_path_redaction_and_byte_cap(self):
+        text = f"credential_secret={_SECRET_PASSWORD} path=/var/secrets/app.key " + ("x" * DIAGNOSTIC_MAX_BYTES)
+        sanitized = sanitize_diagnostic_text(text, max_bytes=256)
+        self.assertNotIn(_SECRET_PASSWORD, sanitized)
+        self.assertNotIn("/var/secrets/app.key", sanitized)
+        self.assertIn("[path]", sanitized)
+        self.assertTrue(sanitized.endswith("...[truncated]"))
+        self.assertLessEqual(len(sanitized.encode("utf-8")), 256)
+
+    def test_sanitize_exception_redacts_compound_secret(self):
+        exc = RuntimeError(f"failed with credential_secret={_SECRET_PASSWORD}")
+        sanitized = sanitize_exception(exc)
+        self.assertNotIn(_SECRET_PASSWORD, sanitized["message"])
+        self.assertIn(f"credential_secret={REDACTED_VALUE}", sanitized["message"])
 
 
 if __name__ == "__main__":

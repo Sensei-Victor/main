@@ -253,6 +253,19 @@ def _metadata(source: Path) -> dict:
 
 
 class EmbedFrameCallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Embeds run in the shared stego pool; start from fresh children so a
+        # pool forked while another test patched ``stego`` is not reused.
+        stego._reset_stego_pool()
+        self.addCleanup(stego._reset_stego_pool)
+        # The pool children are forked from this test process, which by this
+        # point of a full suite run can already be near the default 512 MiB
+        # RLIMIT_AS. Under that limit a child cannot start the ffmpeg timeout
+        # thread (MemoryError in thread bootstrap) and the embed hangs. These
+        # tests cover frame relay, not the rlimit (test_stego covers that), so
+        # run them in a pool without the address-space cap.
+        stego._get_stego_pool(memory_limit_bytes=0)
+
     def test_callback_receives_every_frame_and_the_total(self) -> None:
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg and ffprobe are required")

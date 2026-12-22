@@ -33,6 +33,14 @@ WITNESS_EXTENSIONS = {".tr"}
 # Max file size to scan to prevent memory exhaustion (oversized input check)
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MiB
 
+# Finding rule for a file over MAX_FILE_SIZE. The file was not read, so it is
+# reported as unscanned instead of passing with no findings. This rule is
+# never written to the baseline and a baseline entry can never suppress it.
+UNSCANNED_OVERSIZED_RULE = "unscanned_oversized_file"
+UNSCANNED_OVERSIZED_MESSAGE = (
+    "oversized input: file exceeds maximum scan size; file was not scanned (unscanned)"
+)
+
 # Test fixtures and test suites containing synthetic/test credentials allowlisted from secret detection
 ALLOWLISTED_SECRET_PATHS = {
     "devx/test_c2pa_parser.py",
@@ -59,6 +67,9 @@ def compute_line_hash(line: str | bytes) -> str:
 
 def rule_matches(entry_rule: str, finding_rule: str) -> bool:
     """Check if a baseline entry rule matches the finding rule."""
+    if finding_rule == UNSCANNED_OVERSIZED_RULE:
+        # An unscanned file is not baselineable, even by an exact entry.
+        return False
     if entry_rule == finding_rule:
         return True
     stellar_aliases = {"stellar_secret_key", "stellar_secret", "STELLAR_SECRET_REGEX"}
@@ -68,7 +79,10 @@ def rule_matches(entry_rule: str, finding_rule: str) -> bool:
     if entry_rule in private_key_aliases and finding_rule in private_key_aliases:
         return True
     if entry_rule == "secrets violation: private key detected":
-        return True
+        # Legacy baseline rule was recorded for the generic secret error message,
+        # but it only ever corresponded to private-key findings; do not let it
+        # suppress unrelated finding types such as stellar_secret_key.
+        return finding_rule in private_key_aliases
     return False
 
 
@@ -140,18 +154,14 @@ def get_files_to_scan(repo_root: Path) -> List[str]:
 
 
 def find_secrets(file_path: Path, repo_root: Path | None = None) -> List[Dict[str, str]]:
-    """Scan a file and return secret findings as {path, rule, line_hash}."""
+    """Scan a file and return secret findings as {path, rule, line_hash}.
+
+    A file over MAX_FILE_SIZE is not read. It returns one explicit
+    unscanned_oversized_file finding with an empty line_hash, so a large
+    file never passes as if it had been scanned and found clean.
+    """
     findings = []
     if not file_path.is_file():
-        return findings
-    try:
-        if file_path.stat().st_size > MAX_FILE_SIZE:
-            return findings
-        content = file_path.read_bytes()
-    except OSError:
-        return findings
-
-    if b"harpocrates:ignore-file" in content or b"trufflehog:ignore" in content:
         return findings
 
     if repo_root:
@@ -164,6 +174,20 @@ def find_secrets(file_path: Path, repo_root: Path | None = None) -> List[Dict[st
             rel_path = file_path.as_posix()
         except Exception:
             rel_path = str(file_path).replace("\\", "/")
+
+    try:
+        if file_path.stat().st_size > MAX_FILE_SIZE:
+            return [{
+                "path": rel_path,
+                "rule": UNSCANNED_OVERSIZED_RULE,
+                "line_hash": "",
+            }]
+        content = file_path.read_bytes()
+    except OSError:
+        return findings
+
+    if b"harpocrates:ignore-file" in content or b"trufflehog:ignore" in content:
+        return findings
 
     for line in content.splitlines():
         line_hash = compute_line_hash(line)
@@ -220,7 +244,8 @@ def scan_file(
     try:
         size = file_path.stat().st_size
         if size > MAX_FILE_SIZE:
-            errors.append("oversized input: file exceeds maximum scan size")
+            # Not baselineable and not allowlistable: the file was not read.
+            errors.append(UNSCANNED_OVERSIZED_MESSAGE)
             return errors
     except OSError:
         errors.append("malformed input: unable to stat file")
@@ -296,11 +321,19 @@ def main(argv: List[str] | None = None, repo_root: Path | None = None) -> int:
 
     if args.update_baseline:
         all_findings = []
+        unscanned_paths = []
         for rel_path in files:
             file_path = repo_root / rel_path
             if file_path.name == "secret_scanner.py" or rel_path == baseline_rel:
                 continue
-            all_findings.extend(find_secrets(file_path, repo_root=repo_root))
+            for finding in find_secrets(file_path, repo_root=repo_root):
+                if finding["rule"] == UNSCANNED_OVERSIZED_RULE:
+                    # Never written to the baseline. Reported below and the
+                    # run fails, so updating the baseline cannot make an
+                    # unscanned file look reviewed.
+                    unscanned_paths.append(finding["path"])
+                else:
+                    all_findings.append(finding)
 
         unique_findings = []
         seen = set()
@@ -316,6 +349,15 @@ def main(argv: List[str] | None = None, repo_root: Path | None = None) -> int:
         unique_findings.sort(key=lambda x: (x["path"], x["rule"], x["line_hash"]))
         save_baseline(baseline_path, unique_findings)
         print(f"Updated baseline with {len(unique_findings)} entries at {baseline_path}")
+        if unscanned_paths:
+            for unscanned_path in sorted(set(unscanned_paths)):
+                print(f"[{unscanned_path}] {UNSCANNED_OVERSIZED_MESSAGE}", file=sys.stderr)
+            print(
+                "Secret scanning failed: oversized files were not scanned "
+                "and were not added to the baseline.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
 
     baseline_entries = load_baseline(baseline_path)

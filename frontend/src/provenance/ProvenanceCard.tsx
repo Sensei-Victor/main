@@ -110,8 +110,18 @@ export default function ProvenanceCard({ provenance }: ProvenanceCardProps) {
       ) : null}
 
       {disputeMessage ? (
-        <div className="provenance-dispute" role="status" aria-live="polite" data-testid="provenance-dispute">
-          <strong>Under dispute</strong>
+        <div
+          className="provenance-dispute"
+          role="status"
+          aria-live="polite"
+          data-testid="provenance-dispute"
+          data-dispute-status={provenance.disputes.status}
+        >
+          <strong>
+            {provenance.disputes.status === 'unavailable'
+              ? 'Dispute status unavailable'
+              : 'Under dispute'}
+          </strong>
           <p>{disputeMessage}</p>
         </div>
       ) : null}

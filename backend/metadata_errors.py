@@ -152,6 +152,15 @@ def taxonomy() -> list[dict[str, Any]]:
     ]
 
 
+def _unpickle_metadata_error(
+    code: str,
+    message: str | None,
+    field: str | None,
+    status: int | None,
+) -> "MetadataError":
+    return MetadataError(code, message, field=field, status=status)
+
+
 class MetadataError(ValueError):
     """A metadata failure carrying a canonical taxonomy code.
 
@@ -176,6 +185,12 @@ class MetadataError(ValueError):
         self.field = field
         self.message = message or _DEFAULT_MESSAGES[code]
         super().__init__(self.message)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            _unpickle_metadata_error,
+            (self.code, self.message, self.field, self.status),
+        )
 
     def as_payload(self) -> dict[str, Any]:
         """Return the canonical ``error`` object (without ``request_id``)."""

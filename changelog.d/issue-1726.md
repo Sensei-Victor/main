@@ -1,0 +1,2 @@
+### Security
+- Tenant export manifest verification now fails closed when a payload cannot be inspected: payloads that are not parseable entry lists, JSON payloads of any other shape, and compressed (base64+gzip) payloads that cannot be decoded or inflated all fail verification with machine-readable errors. Compressed payloads are decoded and inspected within explicit bounds (`VERIFY_MAX_COMPRESSED_PAYLOAD_CHARS`, `VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES`) so entry-count and credential-leak checks apply to them and hostile payloads cannot serve as decompression bombs (#1726).

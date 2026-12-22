@@ -1,0 +1,171 @@
+{
+  "fixtureVersion": 1,
+  "description": "Shared canonical JSON hashing vectors for the backend, CLI and frontend (synthetic test-only data).",
+  "encoding": {
+    "objectKeys": "sorted recursively by Unicode code point",
+    "separators": [
+      ",",
+      ":"
+    ],
+    "asciiEscaping": true,
+    "hexDigestFieldsFoldedToLowercase": [
+      "sourceHash",
+      "proofId"
+    ],
+    "nonFinite": "rejected"
+  },
+  "vectors": [
+    {
+      "name": "flat-object",
+      "description": "Top-level keys are sorted and non-string primitives keep their JSON types.",
+      "input": {
+        "z": 1,
+        "a": "first",
+        "m": null
+      },
+      "canonical": "{\"a\":\"first\",\"m\":null,\"z\":1}",
+      "sha256": "614354daad0c547f50515a768d8333d76d7143f934bc5607b06d1b4ed3f8203d"
+    },
+    {
+      "name": "nested-objects-and-arrays",
+      "description": "Object keys are sorted recursively while array order is preserved.",
+      "input": {
+        "z": {
+          "b": [
+            3,
+            {
+              "d": 4,
+              "c": 2.5
+            },
+            true
+          ],
+          "a": false
+        },
+        "a": null,
+        "items": [
+          {
+            "b": 2,
+            "a": 1
+          },
+          {
+            "y": "nested",
+            "x": []
+          }
+        ]
+      },
+      "canonical": "{\"a\":null,\"items\":[{\"a\":1,\"b\":2},{\"x\":[],\"y\":\"nested\"}],\"z\":{\"a\":false,\"b\":[3,{\"c\":2.5,\"d\":4},true]}}",
+      "sha256": "5de72363393e37fb71c30fa471624a62411c5a02819292e420f2f21e0a033488"
+    },
+    {
+      "name": "empty-containers",
+      "description": "Empty objects and arrays serialize compactly without inserting whitespace.",
+      "input": {
+        "emptyArray": [],
+        "emptyObject": {},
+        "nested": {
+          "a": {}
+        },
+        "a": [
+          []
+        ]
+      },
+      "canonical": "{\"a\":[[]],\"emptyArray\":[],\"emptyObject\":{},\"nested\":{\"a\":{}}}",
+      "sha256": "896c2dbebb99c262e12e5237655748c81dff9a7c26bf7b1be72a260f45365125"
+    },
+    {
+      "name": "unicode-keys-and-values",
+      "description": "Unicode keys sort by code point and non-ASCII characters are escaped as lowercase \\uXXXX sequences like Python json.dumps(ensure_ascii=True).",
+      "input": {
+        "emoji": "héllo 🌍",
+        "日本語": "テスト",
+        "Ω": "ohm",
+        "escapes": "line\nbreak\t\"quoted\"\\slash",
+        "nested": {
+          "é": "café",
+          "z": "Ω"
+        }
+      },
+      "canonical": "{\"emoji\":\"h\\u00e9llo \\ud83c\\udf0d\",\"escapes\":\"line\\nbreak\\t\\\"quoted\\\"\\\\slash\",\"nested\":{\"z\":\"\\u03a9\",\"\\u00e9\":\"caf\\u00e9\"},\"\\u03a9\":\"ohm\",\"\\u65e5\\u672c\\u8a9e\":\"\\u30c6\\u30b9\\u30c8\"}",
+      "sha256": "396be18f6e98632ec999e71299e86c17608c86e093f7ed2070db56ed0ffddd11"
+    },
+    {
+      "name": "uppercase-digest-fields-folded",
+      "description": "Only top-level sourceHash/proofId 32-byte hex digests are folded to lowercase; nested fields keep their original case.",
+      "input": {
+        "protocol": "harpocrates",
+        "version": 2,
+        "tier": "seal",
+        "sourceHash": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB",
+        "proofId": "CdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCdCd",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "nested": {
+          "sourceHash": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        }
+      },
+      "canonical": "{\"nested\":{\"sourceHash\":\"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\"},\"proofId\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"protocol\":\"harpocrates\",\"sourceHash\":\"abababababababababababababababababababababababababababababababab\",\"tier\":\"seal\",\"timestamp\":\"2026-01-01T00:00:00+00:00\",\"version\":2}",
+      "sha256": "0e1a0fdd3ccdd19142339b54d134b1237d2da1f14cb69cdc4ac81f9decd3277b"
+    },
+    {
+      "name": "pinned-metadata-statement",
+      "description": "Existing backend metadata statement and pinned digest; must remain byte-for-byte compatible.",
+      "input": {
+        "protocol": "harpocrates",
+        "version": 2,
+        "tier": "silent",
+        "sourceHash": "abababababababababababababababababababababababababababababababab",
+        "proofId": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "timestamp": "2026-01-01T00:00:00+00:00"
+      },
+      "canonical": "{\"proofId\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"protocol\":\"harpocrates\",\"sourceHash\":\"abababababababababababababababababababababababababababababababab\",\"tier\":\"silent\",\"timestamp\":\"2026-01-01T00:00:00+00:00\",\"version\":2}",
+      "sha256": "237660d62ad5a362b71bbc37a4c0fe39806ee4582cf83ba878b71d785ff51e1b"
+    }
+  ],
+  "rejectedNonFinite": [
+    {
+      "name": "nan-top-level",
+      "description": "A top-level NaN number is rejected instead of being serialized as null or a bare token.",
+      "input": {
+        "protocol": "harpocrates",
+        "score": 0
+      },
+      "path": [
+        "score"
+      ],
+      "value": "NaN"
+    },
+    {
+      "name": "infinity-nested",
+      "description": "Infinity anywhere inside nested objects and arrays is rejected.",
+      "input": {
+        "outer": {
+          "inner": [
+            1,
+            2,
+            0
+          ]
+        }
+      },
+      "path": [
+        "outer",
+        "inner",
+        2
+      ],
+      "value": "Infinity"
+    },
+    {
+      "name": "negative-infinity-in-array",
+      "description": "-Infinity inside an array is rejected.",
+      "input": {
+        "values": [
+          0,
+          "x"
+        ]
+      },
+      "path": [
+        "values",
+        0
+      ],
+      "value": "-Infinity"
+    }
+  ]
+}
